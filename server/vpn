@@ -1,0 +1,303 @@
+#!/bin/sh
+# own-vpn: a small WireGuard server. This one script is both the container's
+# main process ("vpn run") and the tool that manages clients.
+#
+# State in /data:
+#   server.key               private key of this server
+#   ipv6-prefix              random private IPv6 prefix, e.g. fd12:3456:789a
+#   clients/NAME/id          number of the client, its address is SUBNET.id
+#   clients/NAME/public.key, preshared.key
+#   clients/NAME/private.key only if the key pair was generated here
+set -eu
+umask 077
+
+DATA=${VPN_DATA:-/data}
+CLIENTS=$DATA/clients
+IF=wg0
+PORT_INTERNAL=51820
+
+HOST=${VPN_HOST:-}
+PORT=${VPN_PORT:-51820}
+SUBNET=${VPN_SUBNET:-10.71.0.0/24}
+DNS=${VPN_DNS-9.9.9.9, 149.112.112.112}
+ALLOWED_IPS=${VPN_ALLOWED_IPS:-0.0.0.0/0, ::/0}
+MTU=${VPN_MTU:-}
+CLIENT_TO_CLIENT=${VPN_CLIENT_TO_CLIENT:-false}
+
+log() { echo "own-vpn: $*" >&2; }
+die() { log "error: $*"; exit 1; }
+
+usage() {
+	cat <<-USAGE
+	Usage: vpn COMMAND
+
+	  add NAME [PUBLIC_KEY]  add a client and print its configuration
+	                         With PUBLIC_KEY, the private key stays on the client.
+	  show NAME              print the configuration of a client
+	  qr NAME                show it as QR code for the WireGuard mobile app
+	  list                   list clients, last contact and traffic
+	  remove NAME            remove a client, its access ends immediately
+	USAGE
+}
+
+check_settings() {
+	[ -n "$HOST" ] || die "VPN_HOST is not set. Set it to the public IP address or domain of this server."
+	case $HOST in
+		*[!A-Za-z0-9.:_\[\]-]*) die "VPN_HOST '$HOST' is not a host name or IP address" ;;
+		\[*\]) ;;
+		*:*:*) HOST="[$HOST]" ;;
+		*:*) die "VPN_HOST must not contain a port, use VPN_PORT for that" ;;
+	esac
+	echo "$SUBNET" | grep -Eq '^([0-9]{1,3}\.){3}0/24$' || die "VPN_SUBNET must look like 10.71.0.0/24"
+	case $PORT in '' | *[!0-9]*) die "VPN_PORT must be a number" ;; esac
+	NET4=${SUBNET%.0/24}
+}
+
+check_name() {
+	echo "${1:-}" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$' ||
+		die "client names consist of 1 to 32 letters, digits, '-' and '_'"
+}
+
+need_client() {
+	check_name "${1:-}"
+	[ -f "$CLIENTS/$1/id" ] || die "there is no client '$1'"
+}
+
+lock() {
+	exec 9>"$DATA/.lock"
+	flock 9
+}
+
+init_data() {
+	mkdir -p "$CLIENTS" || die "cannot write to $DATA"
+	[ -s "$DATA/server.key" ] || wg genkey >"$DATA/server.key"
+	[ -s "$DATA/ipv6-prefix" ] ||
+		od -An -N5 -tx1 /dev/urandom | awk '{ print "fd" $1 ":" $2 $3 ":" $4 $5 }' >"$DATA/ipv6-prefix"
+}
+
+server_config() {
+	echo "[Interface]"
+	echo "PrivateKey = $(cat "$DATA/server.key")"
+	echo "ListenPort = $PORT_INTERNAL"
+	for dir in "$CLIENTS"/*/; do
+		[ -f "$dir/id" ] || continue
+		id=$(cat "$dir/id")
+		echo "[Peer]"
+		echo "PublicKey = $(cat "$dir/public.key")"
+		echo "PresharedKey = $(cat "$dir/preshared.key")"
+		echo "AllowedIPs = $NET4.$id/32, $NET6::$id/128"
+	done
+}
+
+# Load the client list into the running interface. Connected clients stay connected.
+apply() {
+	if [ -d "/sys/class/net/$IF" ]; then
+		server_config | wg syncconf "$IF" /dev/stdin
+	fi
+}
+
+client_config() {
+	dir=$CLIENTS/$1
+	id=$(cat "$dir/id")
+	echo "# own-vpn client '$1' on $HOST"
+	echo "[Interface]"
+	if [ -f "$dir/private.key" ]; then
+		echo "PrivateKey = $(cat "$dir/private.key")"
+	else
+		echo "PrivateKey = REPLACE_WITH_YOUR_PRIVATE_KEY"
+	fi
+	echo "Address = $NET4.$id/32, $NET6::$id/128"
+	[ -z "$DNS" ] || echo "DNS = $DNS"
+	[ -z "$MTU" ] || echo "MTU = $MTU"
+	echo
+	echo "[Peer]"
+	echo "PublicKey = $(wg pubkey <"$DATA/server.key")"
+	echo "PresharedKey = $(cat "$dir/preshared.key")"
+	echo "Endpoint = $HOST:$PORT"
+	echo "AllowedIPs = $ALLOWED_IPS"
+	echo "PersistentKeepalive = 25"
+}
+
+create_client() {
+	name=$1
+	public=${2:-}
+	[ ! -e "$CLIENTS/$name" ] || die "client '$name' already exists"
+	if [ -n "$public" ]; then
+		echo "$public" | grep -Eq '^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$' || die "that is not a WireGuard public key"
+		! grep -qxF "$public" "$CLIENTS"/*/public.key 2>/dev/null || die "that public key is already in use"
+	fi
+
+	id=2
+	while cat "$CLIENTS"/*/id 2>/dev/null | grep -qx "$id"; do id=$((id + 1)); done
+	[ "$id" -le 254 ] || die "the subnet is full (253 clients)"
+
+	# Build the client in a temporary folder so that it appears complete or not at all.
+	tmp=$CLIENTS/.new
+	rm -rf "$tmp"
+	mkdir "$tmp"
+	if [ -n "$public" ]; then
+		echo "$public" >"$tmp/public.key"
+	else
+		wg genkey >"$tmp/private.key"
+		wg pubkey <"$tmp/private.key" >"$tmp/public.key"
+	fi
+	wg genpsk >"$tmp/preshared.key"
+	echo "$id" >"$tmp/id"
+	mv "$tmp" "$CLIENTS/$name"
+	log "added client '$name'"
+}
+
+list_clients() {
+	now=$(date +%s)
+	dump=$(wg show "$IF" dump 2>/dev/null | tail -n +2 || true)
+	printf '%-32s %-15s %-16s %12s %12s\n' NAME ADDRESS "LAST CONTACT" RECEIVED SENT
+	for dir in "$CLIENTS"/*/; do
+		[ -f "$dir/id" ] || continue
+		echo "$dump" | awk -v key="$(cat "$dir/public.key")" -v name="$(basename "$dir")" \
+			-v ip="$NET4.$(cat "$dir/id")" -v now="$now" '
+			$1 == key { seen = $5; rx = $6; tx = $7 }
+			END {
+				age = now - seen
+				if (!seen) last = "never"
+				else if (age < 120) last = age " s ago"
+				else if (age < 7200) last = int(age / 60) " min ago"
+				else if (age < 172800) last = int(age / 3600) " h ago"
+				else last = int(age / 86400) " days ago"
+				printf "%-32s %-15s %-16s %8.1f MiB %8.1f MiB\n", name, ip, last, rx / 1048576, tx / 1048576
+			}'
+	done
+}
+
+# Old kernels only support the legacy variant of iptables.
+pick_iptables() {
+	if iptables -w -t nat -S >/dev/null 2>&1; then
+		IPT4=iptables IPT6=ip6tables
+	else
+		IPT4=iptables-legacy IPT6=ip6tables-legacy
+	fi
+}
+
+remove_firewall() {
+	for ipt in $IPT4 $IPT6; do
+		while $ipt -w -D FORWARD -i $IF -j OWNVPN 2>/dev/null; do :; done
+		while $ipt -w -D FORWARD -o $IF -j OWNVPN 2>/dev/null; do :; done
+		while $ipt -w -t nat -D POSTROUTING -j OWNVPN 2>/dev/null; do :; done
+		for table in filter nat; do
+			$ipt -w -t $table -F OWNVPN 2>/dev/null || true
+			$ipt -w -t $table -X OWNVPN 2>/dev/null || true
+		done
+	done
+}
+
+# All rules live in chains of their own and only concern the VPN interface.
+add_firewall() {
+	ipt=$1 source=$2 link_local=$3
+	$ipt -w -N OWNVPN
+	$ipt -w -A OWNVPN -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+	$ipt -w -A OWNVPN -o $IF -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+	# Cloud providers hand out server credentials on link-local addresses.
+	$ipt -w -A OWNVPN -d "$link_local" -j DROP
+	if [ "$CLIENT_TO_CLIENT" = true ]; then
+		$ipt -w -A OWNVPN -i $IF -o $IF -j ACCEPT
+	fi
+	$ipt -w -A OWNVPN -i $IF ! -o $IF -j ACCEPT
+	$ipt -w -A OWNVPN -j DROP
+	$ipt -w -I FORWARD -i $IF -j OWNVPN
+	$ipt -w -I FORWARD -o $IF -j OWNVPN
+
+	$ipt -w -t nat -N OWNVPN
+	$ipt -w -t nat -A OWNVPN -s "$source" ! -o $IF -j MASQUERADE
+	$ipt -w -t nat -A POSTROUTING -j OWNVPN
+}
+
+stop() {
+	trap - TERM INT EXIT
+	log "stopping"
+	remove_firewall
+	ip link del $IF 2>/dev/null || true
+	exit "${1:-0}"
+}
+
+run() {
+	lock
+	init_data
+	NET6=$(cat "$DATA/ipv6-prefix")
+
+	[ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] ||
+		die "IP forwarding is off. Start the container with --sysctl net.ipv4.ip_forward=1"
+
+	for name in $(echo "${VPN_CLIENTS:-}" | tr ',' ' '); do
+		check_name "$name"
+		[ -e "$CLIENTS/$name" ] || create_client "$name"
+	done
+
+	pick_iptables
+	ip link del $IF 2>/dev/null || true
+	trap 'stop 1' EXIT
+	trap 'stop 0' TERM INT
+
+	if ! ip link add $IF type wireguard 2>/dev/null; then
+		log "the kernel does not provide WireGuard here, using the slower wireguard-go"
+		[ -c /dev/net/tun ] || die "wireguard-go needs --device /dev/net/tun (and the container needs --cap-add NET_ADMIN)"
+		wireguard-go $IF >/dev/null 2>&1 || die "could not start wireguard-go, does the container have --cap-add NET_ADMIN?"
+	fi
+
+	apply
+	ip addr add "$NET4.1/24" dev $IF
+	[ -z "$MTU" ] || ip link set $IF mtu "$MTU"
+	ip link set $IF up
+	remove_firewall
+	add_firewall "$IPT4" "$SUBNET" 169.254.0.0/16
+	if ip addr add "$NET6::1/64" dev $IF 2>/dev/null; then
+		add_firewall "$IPT6" "$NET6::/64" fe80::/10
+	else
+		log "IPv6 is not available in this container, clients only get IPv4"
+	fi
+	flock -u 9
+
+	log "running, clients connect to $HOST:$PORT (UDP)"
+	while :; do
+		sleep 3600 &
+		wait $!
+	done
+}
+
+command=${1:-help}
+[ $# -eq 0 ] || shift
+case $command in
+	help | -h | --help) usage; exit ;;
+	add | show | qr | list | remove | run) check_settings ;;
+	*) usage >&2; exit 1 ;;
+esac
+
+if [ "$command" = run ]; then
+	run
+fi
+
+[ -s "$DATA/ipv6-prefix" ] || die "the server has not been started yet"
+NET6=$(cat "$DATA/ipv6-prefix")
+case $command in
+	add)
+		check_name "${1:-}"
+		lock
+		create_client "$1" "${2:-}"
+		apply
+		client_config "$1"
+		;;
+	show)
+		need_client "${1:-}"
+		client_config "$1"
+		;;
+	qr)
+		need_client "${1:-}"
+		client_config "$1" | qrencode -t ansiutf8
+		;;
+	list) list_clients ;;
+	remove)
+		need_client "${1:-}"
+		lock
+		rm -r "${CLIENTS:?}/$1"
+		apply
+		log "removed client '$1'"
+		;;
+esac

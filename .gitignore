@@ -1,0 +1,5 @@
+node_modules/
+desktop/dist/
+desktop/release/
+result
+.env

@@ -1,0 +1,65 @@
+{
+  "name": "own-vpn",
+  "productName": "Own VPN",
+  "version": "0.1.0",
+  "description": "Switch between your VPN connections",
+  "homepage": "https://github.com/finn-freitag/own-vpn",
+  "author": "Finn Freitag <126865059+finn-freitag@users.noreply.github.com>",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "dist/main.cjs",
+  "scripts": {
+    "build": "./build.sh",
+    "start": "./build.sh && electron .",
+    "check": "tsc",
+    "test": "node --test test/*.test.ts",
+    "e2e": "./build.sh && node test/e2e.ts",
+    "dist": "./build.sh && electron-builder --publish never"
+  },
+  "dependencies": {
+    "@jellybrick/dbus-next": "^0.11.4"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "playwright-core": "^1.66.1",
+    "typescript": "^7.1.2"
+  },
+  "build": {
+    "appId": "com.finnfreitag.ownvpn",
+    "files": [
+      "dist",
+      "!node_modules"
+    ],
+    "electronLanguages": [
+      "en-US"
+    ],
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb",
+        "rpm"
+      ],
+      "category": "Network",
+      "icon": "assets/icon.png",
+      "synopsis": "Switch between your VPN connections",
+      "artifactName": "own-vpn-${version}-${arch}.${ext}"
+    },
+    "deb": {
+      "depends": [
+        "network-manager"
+      ]
+    },
+    "rpm": {
+      "depends": [
+        "NetworkManager"
+      ]
+    },
+    "directories": {
+      "output": "release"
+    }
+  }
+}

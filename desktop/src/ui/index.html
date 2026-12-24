@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'">
+	<title>Own VPN</title>
+	<link rel="stylesheet" href="style.css">
+	<script src="ui.js" defer></script>
+</head>
+<body>
+	<header id="status">
+		<div>
+			<h1 id="headline" aria-live="polite">Not connected</h1>
+			<p id="detail"></p>
+		</div>
+		<button id="disconnect" hidden>Disconnect</button>
+	</header>
+
+	<p id="error" class="notice" role="alert" hidden></p>
+	<p id="info" class="notice info" role="status" hidden></p>
+
+	<main>
+		<ul id="list"></ul>
+		<p id="empty" hidden>No VPN yet. Add the configuration that your server created for this computer.</p>
+	</main>
+
+	<footer>
+		<button id="add" class="primary">Add VPN</button>
+	</footer>
+
+	<dialog id="add-dialog" aria-labelledby="add-title">
+		<h2 id="add-title">Add VPN</h2>
+		<div class="tabs" role="tablist">
+			<button role="tab" id="tab-config" aria-controls="form-config" aria-selected="true">Configuration</button>
+			<button role="tab" id="tab-login" aria-controls="form-login" aria-selected="false">University or company</button>
+		</div>
+
+		<form id="form-config" role="tabpanel" aria-labelledby="tab-config">
+			<p class="hint">For your own servers and every other VPN that gives you a WireGuard or OpenVPN file.</p>
+			<div class="field">
+				<button type="button" id="pick">Choose file…</button>
+				<output id="picked"></output>
+			</div>
+			<label class="field" id="paste-field">Or paste the WireGuard configuration
+				<textarea name="text" rows="7" spellcheck="false" placeholder="[Interface]&#10;PrivateKey = …"></textarea>
+			</label>
+			<label class="field">Name
+				<input name="name" maxlength="60" placeholder="Frankfurt" required>
+			</label>
+			<p class="form-error" role="alert" hidden></p>
+			<div class="buttons">
+				<button type="button" data-close>Cancel</button>
+				<button class="primary">Add</button>
+			</div>
+		</form>
+
+		<form id="form-login" role="tabpanel" aria-labelledby="tab-login" hidden>
+			<p class="hint">For VPNs where you log in with a user name and password. You are asked for them when you connect.</p>
+			<label class="field">Name
+				<input name="name" maxlength="60" placeholder="University" required>
+			</label>
+			<label class="field">Server
+				<input name="server" placeholder="vpn.example.edu" spellcheck="false" required>
+			</label>
+			<label class="field">Type
+				<select name="protocol"></select>
+			</label>
+			<p class="hint">Not listed? Add it in the network settings of your system, and it shows up here.</p>
+			<p class="form-error" role="alert" hidden></p>
+			<div class="buttons">
+				<button type="button" data-close>Cancel</button>
+				<button class="primary">Add</button>
+			</div>
+		</form>
+	</dialog>
+
+	<dialog id="edit-dialog" aria-labelledby="edit-title">
+		<h2 id="edit-title">Edit VPN</h2>
+		<form id="form-edit">
+			<div class="row">
+				<label class="field short">Label
+					<input name="label" maxlength="3" spellcheck="false">
+				</label>
+				<label class="field">Name
+					<input name="name" maxlength="60" required>
+				</label>
+			</div>
+			<div id="login-fields">
+				<label class="field">Server
+					<input name="server" spellcheck="false">
+				</label>
+				<label class="field">Type
+					<select name="protocol"></select>
+				</label>
+			</div>
+			<label class="check" id="split-field">
+				<input type="checkbox" name="split">
+				<span>Only use for the VPN's own network
+					<small>Websites and everything else keep using your normal connection.</small>
+				</span>
+			</label>
+			<p class="hint" id="reconnect-hint">Changes apply the next time you connect.</p>
+			<p class="form-error" role="alert" hidden></p>
+			<div class="buttons">
+				<button type="button" id="remove" class="danger">Remove</button>
+				<span class="space"></span>
+				<button type="button" data-close>Cancel</button>
+				<button class="primary">Save</button>
+			</div>
+		</form>
+	</dialog>
+
+	<template id="item">
+		<li>
+			<button class="connection">
+				<span class="label"></span>
+				<span class="text"><span class="name"></span><span class="sub"></span></span>
+				<span class="state"></span>
+			</button>
+			<button class="edit">
+				<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 17l1-4L13.5 3.5a1.5 1.5 0 0 1 2.1 0l.9.9a1.5 1.5 0 0 1 0 2.1L7 16z"/></svg>
+			</button>
+		</li>
+	</template>
+</body>
+</html>

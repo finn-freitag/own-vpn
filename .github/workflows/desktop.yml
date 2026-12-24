@@ -1,0 +1,103 @@
+name: Desktop app
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths: ["desktop/**", "server/**", ".github/workflows/desktop.yml"]
+  pull_request:
+    paths: ["desktop/**", "server/**", ".github/workflows/desktop.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: desktop
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm run check
+      - run: npm test
+      - run: npm run dist -- --dir
+
+      - name: Set up NetworkManager
+        run: |
+          # Keep the runner's own network out of NetworkManager's hands
+          sudo mkdir -p /etc/NetworkManager/conf.d
+          printf '[keyfile]\nunmanaged-devices=type:ethernet;type:bridge;type:veth\n' |
+            sudo tee /etc/NetworkManager/conf.d/10-globally-managed-devices.conf
+          sudo apt-get update -q
+          sudo apt-get install -qy network-manager network-manager-openconnect xvfb
+          sudo systemctl restart NetworkManager
+          # VPN plugins need a connection to run on top of
+          sudo nmcli connection add type dummy ifname dummy0 ipv4.method manual \
+            ipv4.addresses 10.250.0.2/24 ipv4.gateway 10.250.0.1 ipv4.route-metric 9000
+
+      - name: Test the app with real servers
+        run: |
+          docker build -q -t own-vpn:test ../server
+          mkdir -p /tmp/screenshots
+          sudo env OWN_VPN_E2E=1 ELECTRON="$PWD/release/linux-unpacked/own-vpn" \
+            xvfb-run -a -s "-screen 0 1280x1024x24" "$(which node)" test/e2e.ts own-vpn:test /tmp/screenshots
+
+      - if: failure()
+        run: sudo journalctl -u NetworkManager -n 80 --no-pager
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: screenshots
+          path: /tmp/screenshots
+
+  package:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - run: sudo apt-get update -q && sudo apt-get install -qy rpm
+      - run: npm ci --ignore-scripts
+      - run: npm run dist -- --x64 --arm64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          path: |
+            desktop/release/*.AppImage
+            desktop/release/*.deb
+            desktop/release/*.rpm
+          if-no-files-found: error
+
+  release:
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+          path: packages
+      - run: gh release create "$GITHUB_REF_NAME" packages/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

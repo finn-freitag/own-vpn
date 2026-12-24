@@ -1,0 +1,40 @@
+services:
+  vpn:
+    image: ghcr.io/finn-freitag/own-vpn:latest
+    container_name: vpn
+    restart: unless-stopped
+    environment:
+      # Public IP address or domain of this server. Set it in the .env file.
+      VPN_HOST: ${VPN_HOST:?Set VPN_HOST in the .env file}
+      VPN_PORT: ${VPN_PORT:-51820}
+      VPN_CLIENTS: ${VPN_CLIENTS:-}
+      VPN_SUBNET: ${VPN_SUBNET:-10.71.0.0/24}
+      VPN_DNS: ${VPN_DNS-9.9.9.9, 149.112.112.112}
+      VPN_ALLOWED_IPS: ${VPN_ALLOWED_IPS:-0.0.0.0/0, ::/0}
+      VPN_MTU: ${VPN_MTU:-}
+      VPN_CLIENT_TO_CLIENT: ${VPN_CLIENT_TO_CLIENT:-false}
+    ports:
+      - "${VPN_PORT:-51820}:51820/udp"
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs:
+      - /run
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    sysctls:
+      net.ipv4.ip_forward: 1
+      net.ipv6.conf.all.disable_ipv6: 0
+      net.ipv6.conf.default.disable_ipv6: 0
+      net.ipv6.conf.all.forwarding: 1
+    # Only needed on servers whose kernel has no WireGuard (older than 5.6):
+    # devices:
+    #   - /dev/net/tun
+
+volumes:
+  data:
