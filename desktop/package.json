@@ -1,7 +1,7 @@
 {
   "name": "own-vpn",
   "productName": "Own VPN",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Switch between your VPN connections",
   "homepage": "https://github.com/finn-freitag/own-vpn",
   "author": "Finn Freitag <126865059+finn-freitag@users.noreply.github.com>",
@@ -50,12 +50,33 @@
     },
     "deb": {
       "depends": [
-        "network-manager"
+        "network-manager",
+        "libasound2t64 | libasound2",
+        "libatspi2.0-0",
+        "libgbm1",
+        "libgtk-3-0",
+        "libnotify4",
+        "libnss3",
+        "libsecret-1-0",
+        "libuuid1",
+        "libxss1",
+        "libxtst6",
+        "xdg-utils"
       ]
     },
     "rpm": {
       "depends": [
-        "NetworkManager"
+        "NetworkManager",
+        "at-spi2-core",
+        "gtk3",
+        "(libuuid or libuuid1)",
+        "(alsa-lib or libasound2)",
+        "(libXScrnSaver or libXss1)",
+        "(libXtst or libXtst6)",
+        "(libgbm or mesa-libgbm or libgbm1)",
+        "libnotify",
+        "(nss or mozilla-nss)",
+        "xdg-utils"
       ]
     },
     "directories": {
