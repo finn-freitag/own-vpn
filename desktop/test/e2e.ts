@@ -6,7 +6,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { _electron, type Page } from 'playwright-core';
@@ -49,6 +49,48 @@ function startServer(name: string): { address: string; config: string } {
 	}
 }
 
+/** A plugin with a tunnel, a tunnel that always fails, a network and a filter. It first wants a file to exist. */
+function packPlugin(): string {
+	mkdirSync(path.join(temp, 'demo'));
+	writeFileSync(path.join(temp, 'demo/plugin.json'), JSON.stringify({
+		api: 1, id: 'demo', name: 'Demo', version: '1.0', description: 'Shows what plugins can do.', run: 'plugin.mjs',
+	}));
+	writeFileSync(path.join(temp, 'demo/plugin.mjs'), `
+		import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+		import { createInterface } from 'node:readline';
+		const ready = () => existsSync(${JSON.stringify(path.join(temp, 'ready'))});
+		const file = process.env.OWN_VPN_DATA + '/state';
+		const state = existsSync(file) ? JSON.parse(readFileSync(file)) : { color: 'red' };
+		const set = (changes) => writeFileSync(file, JSON.stringify(Object.assign(state, changes)));
+		const send = (message) => console.log(JSON.stringify(message));
+		const methods = {
+			list: () => ready() ? { connections: [
+				{ id: 'tunnel', name: 'Demo tunnel', role: 'tunnel', state: state.tunnel ?? 'off' },
+				{ id: 'broken', name: 'Broken tunnel', role: 'tunnel', state: 'off' },
+				{ id: 'network', name: 'Demo network', role: 'network', state: state.network ?? 'off', server: 'a long text that explains something and needs a second line' },
+				{ id: 'filter', name: 'Demo filter', role: 'filter', state: state.filter ?? 'off', kind: state.note },
+			] } : { problem: 'Something is missing.', command: 'sudo fix-it' },
+			connect({ id }) { if (id === 'broken') throw new Error('Out of order.'); set({ [id]: 'on' }); },
+			disconnect: ({ id }) => set({ [id]: 'off' }),
+			settings: () => [
+				{ name: 'color', type: 'select', label: 'Color', value: state.color, options: [{ value: 'red', label: 'Red' }, { value: 'blue', label: 'Blue' }] },
+				{ name: 'fast', type: 'checkbox', label: 'Fast', hint: 'Faster than slow', value: !!state.fast },
+				{ name: 'note', type: 'textarea', label: 'Note', value: state.note ?? '' },
+			],
+			save({ values }) { if (values.fast && values.color === 'red') throw new Error('Red is never fast.'); set(values); },
+		};
+		createInterface({ input: process.stdin }).on('line', (line) => {
+			const { id, method, params } = JSON.parse(line);
+			try { send({ id, result: methods[method](params) }); } catch (error) { send({ id, error: error.message }); }
+		}).on('close', () => process.exit());
+		let before = ready();
+		setInterval(() => { if (ready() !== before) { before = ready(); send({ event: 'change' }); } }, 200);
+	`);
+	const archive = path.join(temp, 'demo.tar.gz');
+	sh('tar', '-czf', archive, '-C', temp, 'demo');
+	return archive;
+}
+
 async function eventually(what: string, check: () => boolean | Promise<boolean>, seconds = 15): Promise<void> {
 	const end = Date.now() + seconds * 1000;
 	while (Date.now() < end) {
@@ -73,6 +115,7 @@ async function main(): Promise<void> {
 	const app = await _electron.launch({
 		executablePath: process.env.ELECTRON ?? path.resolve('node_modules/electron/dist/electron'),
 		args: ['.', '--no-sandbox', `--user-data-dir=${temp}/profile`],
+		env: { ...process.env, XDG_DATA_HOME: path.join(temp, 'data') } as Record<string, string>,
 	});
 	const page = await app.firstWindow();
 	page.on('pageerror', (error) => console.error('page error:', error));
@@ -194,6 +237,64 @@ async function main(): Promise<void> {
 		await page.click('#remove');
 		await eventually('is removed', async () => (await row('Offline').count()) === 0);
 		assert.ok(!nmcli('-g', 'NAME', 'connection', 'show').includes('Offline'));
+
+		// Plugins
+		await app.evaluate(({ dialog }, file) => {
+			dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
+			dialog.showMessageBox = async () => ({ response: 0, checkboxChecked: false });
+		}, packPlugin());
+		await page.click('#plugins');
+		await page.click('#install');
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		assert.ok(!existsSync(path.join(temp, 'data/own-vpn/plugins/demo')), 'installing needs a confirmation');
+		await app.evaluate(({ dialog }) => {
+			dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false });
+		});
+		await page.click('#install');
+		await eventually('a new plugin says what is missing', async () =>
+			(await page.locator('#plugin-problem p').innerText()) === 'Something is missing.' && (await page.locator('#plugin-problem code').innerText()) === 'sudo fix-it');
+		await shot('plugin-problem');
+		await page.click('#copy');
+		await eventually('the command can be copied', async () => (await app.evaluate(({ clipboard }) => clipboard.readText())) === 'sudo fix-it');
+		writeFileSync(path.join(temp, 'ready'), '');
+		await eventually('the settings appear when it is solved', async () =>
+			(await page.locator('#plugin-problem').isHidden()) && (await page.inputValue('#form-plugin [name=color]')) === 'red');
+		await page.check('#form-plugin [name=fast]');
+		await page.click('#form-plugin .buttons .primary');
+		await eventually('the plugin can refuse settings', async () => (await page.locator('#form-plugin .form-error').innerText()) === 'Red is never fast.');
+		await page.selectOption('#form-plugin [name=color]', 'blue');
+		await page.fill('#form-plugin [name=note]', 'one\ntwo');
+		await shot('plugin-settings');
+		await page.click('#form-plugin .buttons .primary');
+		await eventually('settings are saved', () => /"color":"blue","fast":true,"note":"one\\ntwo"/.test(readFileSync(path.join(temp, 'data/own-vpn/plugin-data/demo/state'), 'utf8')));
+
+		await row('Demo network').locator('.connection').click();
+		await eventually('a network runs next to the VPN', async () =>
+			(await row('Demo network').locator('.state').innerText()) === 'Connected' && (await headline()) === 'Frankfurt' && activeVpns().join() === 'Frankfurt');
+		await row('Demo filter').locator('.connection').click();
+		await eventually('a filter runs next to both', async () =>
+			(await row('Demo filter').locator('.state').innerText()) === 'On' && (await page.locator('#filters').isVisible()) && (await headline()) === 'Frankfurt' && activeVpns().join() === 'Frankfurt');
+		assert.ok(await page.evaluate(() => [...document.querySelectorAll('*')].every((e) => e.scrollWidth <= e.clientWidth || getComputedStyle(e).overflowX !== 'auto')), 'nothing is wider than the window');
+		await shot('plugin-network');
+		await row('Demo tunnel').locator('.connection').click();
+		await eventually('a tunnel of a plugin replaces the VPN', async () => (await headline()) === 'Demo tunnel' && !activeVpns().length);
+		await row('Broken tunnel').locator('.connection').click();
+		await eventually('its failure goes back to the previous tunnel', async () =>
+			(await page.locator('#error').innerText()) === 'Out of order. You are connected to Demo tunnel again.' && (await headline()) === 'Demo tunnel');
+		await page.click('#disconnect');
+		await eventually('the network stays when the tunnel is disconnected', async () => (await headline()) === 'Demo network');
+		await row('Demo tunnel').locator('.connection').click();
+		await eventually('the tunnel connects again', async () => (await headline()) === 'Demo tunnel');
+		await row('Frankfurt').locator('.connection').click();
+		await eventually('a VPN replaces the tunnel of a plugin', async () => (await headline()) === 'Frankfurt' && (await row('Demo tunnel').locator('.state').innerText()) === '');
+		await row('Demo network').locator('.connection').click();
+		await eventually('the network can be left alone', async () => (await row('Demo network').locator('.state').innerText()) === '' && (await headline()) === 'Frankfurt');
+
+		await row('Demo network').locator('.edit').click();
+		await page.click('#remove-plugin');
+		await page.click('#remove-plugin');
+		await eventually('a plugin can be removed', async () =>
+			(await row('Demo tunnel').count()) === 0 && (await page.locator('#networks').isHidden()) && (await page.locator('#filters').isHidden()) && !existsSync(path.join(temp, 'data/own-vpn/plugins/demo')));
 
 		await app.evaluate(({ app }) => app.quit()).catch(() => {});
 		await eventually('the VPN stays connected after quitting', () => activeVpns().join() === 'Frankfurt');

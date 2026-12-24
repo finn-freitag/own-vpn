@@ -1,4 +1,4 @@
-import type { Api, Connection, PickedFile, Snapshot } from '../types.ts';
+import type { Api, Connection, Field, PickedFile, PluginInfo, Snapshot } from '../types.ts';
 
 declare global {
 	interface Window {
@@ -20,7 +20,7 @@ const PROTOCOLS: Record<string, string> = {
 	array: 'Array Networks',
 };
 
-let snapshot: Snapshot = { connections: [] };
+let snapshot: Snapshot = { connections: [], plugins: [] };
 
 // ---- Main view ----
 
@@ -38,11 +38,14 @@ const STATE_TEXT = { off: '', connecting: 'Connecting…', on: 'Connected', disc
 
 function render(): void {
 	const { connections, problem } = snapshot;
-	const active = connections.filter((c) => c.state !== 'off');
+	const tunnels = connections.filter((c) => c.role === 'tunnel');
+	const networks = connections.filter((c) => c.role === 'network');
+	const active = tunnels.filter((c) => c.state !== 'off');
+	const joined = networks.filter((c) => c.state === 'on');
 	const current = active.find((c) => c.state === 'on') ?? active[0];
 
 	let headline = 'Not connected';
-	let detail = connections.length ? 'Choose a VPN to connect.' : '';
+	let detail = tunnels.length ? 'Choose a VPN to connect.' : '';
 	if (problem) {
 		headline = 'Not available';
 		detail = problem;
@@ -54,15 +57,24 @@ function render(): void {
 	} else if (current) {
 		headline = current.name;
 		detail = STATE_TEXT[current.state];
+	} else if (joined.length) {
+		headline = joined.map((c) => c.name).join(', ');
+		detail = 'Connected. Everything else uses your normal connection.';
 	}
 	setText($('headline'), headline);
 	setText($('detail'), detail);
 	$('status').className = current?.state === 'on' ? (current.silent ? 'silent' : 'on') : '';
 	$('disconnect').hidden = !current;
 	$('disconnect').textContent = current?.state === 'connecting' ? 'Cancel' : 'Disconnect';
-	$('empty').hidden = connections.length > 0 || !!problem;
+	$('empty').hidden = tunnels.length > 0 || !!problem;
 	$<HTMLButtonElement>('add').disabled = !!problem;
-	renderList(connections);
+	renderList($('list'), tunnels);
+	renderList($('network-list'), networks);
+	$('networks').hidden = !networks.length;
+	const filters = connections.filter((c) => c.role === 'filter');
+	renderList($('filter-list'), filters);
+	$('filters').hidden = !filters.length;
+	renderPlugins();
 }
 
 function setText(element: Element, text: string): void {
@@ -70,40 +82,39 @@ function setText(element: Element, text: string): void {
 }
 
 /** Reuses the existing elements, so that focus and clicks survive an update. */
-function renderList(connections: Connection[]): void {
-	const list = $('list');
-	const old = new Map([...list.children].map((li) => [(li as HTMLElement).dataset.uuid, li as HTMLElement]));
+function renderList(list: HTMLElement, connections: Connection[]): void {
+	const old = new Map([...list.children].map((li) => [(li as HTMLElement).dataset.id, li as HTMLElement]));
 	connections.forEach((c, index) => {
-		let li = old.get(c.uuid);
-		old.delete(c.uuid);
+		let li = old.get(c.id);
+		old.delete(c.id);
 		if (!li) {
 			li = ($<HTMLTemplateElement>('item').content.cloneNode(true) as DocumentFragment).querySelector('li')!;
-			li.dataset.uuid = c.uuid;
-			li.querySelector('.connection')!.addEventListener('click', () => void toggle(c.uuid));
-			li.querySelector('.edit')!.addEventListener('click', () => openEdit(c.uuid));
+			li.dataset.id = c.id;
+			li.querySelector('.connection')!.addEventListener('click', () => void toggle(c.id));
+			li.querySelector('.edit')!.addEventListener('click', () => (c.plugin ? openPlugin(c.plugin) : openEdit(c.id)));
 		}
 		if (list.children[index] !== li) list.insertBefore(li, list.children[index] ?? null);
 		li.className = c.state;
 		setText(li.querySelector('.label')!, c.label);
 		setText(li.querySelector('.name')!, c.name);
 		setText(li.querySelector('.sub')!, [KINDS[c.kind] ?? c.kind, c.server].filter(Boolean).join(' · '));
-		setText(li.querySelector('.state')!, STATE_TEXT[c.state]);
+		setText(li.querySelector('.state')!, c.role === 'filter' && c.state === 'on' ? 'On' : STATE_TEXT[c.state]);
 		li.querySelector('.connection')!.setAttribute('aria-pressed', String(c.state === 'on'));
 		li.querySelector('.edit')!.setAttribute('aria-label', `Edit ${c.name}`);
 	});
 	for (const li of old.values()) li.remove();
 }
 
-const find = (uuid: string) => snapshot.connections.find((c) => c.uuid === uuid);
+const find = (id: string) => snapshot.connections.find((c) => c.id === id);
 
 function notice(id: 'error' | 'info', text: string): void {
 	$(id).textContent = text;
 	$(id).hidden = !text;
 }
 
-async function toggle(uuid: string): Promise<void> {
-	const off = find(uuid)?.state === 'off';
-	await attempt(() => (off ? vpn.connect(uuid) : vpn.disconnect()));
+async function toggle(id: string): Promise<void> {
+	const off = find(id)?.state === 'off';
+	await attempt(() => (off ? vpn.connect(id) : vpn.disconnect(id)));
 }
 
 async function attempt(action: () => Promise<void>): Promise<void> {
@@ -133,7 +144,7 @@ for (const button of document.querySelectorAll('[data-close]')) {
 	button.addEventListener('click', () => button.closest('dialog')!.close());
 }
 
-function formError(form: HTMLFormElement, text: string): void {
+function formError(form: HTMLElement, text: string): void {
 	const element = form.querySelector<HTMLElement>('.form-error')!;
 	element.textContent = text;
 	element.hidden = !text;
@@ -219,10 +230,10 @@ onSubmit('form-login', async (form) => {
 
 let edited = '';
 
-function openEdit(uuid: string): void {
-	const connection = find(uuid);
+function openEdit(id: string): void {
+	const connection = find(id);
 	if (!connection) return;
-	edited = uuid;
+	edited = id;
 	const form = $<HTMLFormElement>('form-edit');
 	formError(form, '');
 	field(form, 'name').value = connection.name;
@@ -262,6 +273,152 @@ $('remove').addEventListener('click', async () => {
 		editDialog.close();
 	} catch (error) {
 		formError($<HTMLFormElement>('form-edit'), (error as Error).message);
+	}
+});
+
+// ---- Plugins ----
+
+const pluginsDialog = $<HTMLDialogElement>('plugins-dialog');
+const pluginDialog = $<HTMLDialogElement>('plugin-dialog');
+const pluginForm = $<HTMLFormElement>('form-plugin');
+/** The plugin in the dialog, and the problem it had when its form was loaded */
+let shown: { id: string; problem?: string } | undefined;
+let fields: Field[] = [];
+
+function renderPlugins(): void {
+	const { plugins } = snapshot;
+	$('no-plugins').hidden = plugins.length > 0;
+	const list = $('plugin-list');
+	const old = new Map([...list.children].map((li) => [(li as HTMLElement).dataset.id, li as HTMLElement]));
+	for (const plugin of plugins) {
+		const li = old.get(plugin.id) ?? ($<HTMLTemplateElement>('plugin-item').content.cloneNode(true) as DocumentFragment).querySelector('li')!;
+		if (!old.delete(plugin.id)) {
+			li.dataset.id = plugin.id;
+			li.querySelector('button')!.addEventListener('click', () => openPlugin(plugin.id));
+			list.append(li);
+		}
+		li.className = plugin.problem ? 'problem' : '';
+		setText(li.querySelector('.name')!, plugin.name);
+		setText(li.querySelector('.sub')!, plugin.description);
+		setText(li.querySelector('.state')!, plugin.problem ? 'Needs attention' : plugin.version);
+	}
+	for (const li of old.values()) li.remove();
+
+	const plugin = plugins.find((p) => p.id === shown?.id);
+	if (!pluginDialog.open || !shown) return;
+	if (!plugin) return pluginDialog.close();
+	renderProblem(plugin);
+	if (plugin.problem !== shown.problem) void loadFields(plugin);
+}
+
+function renderProblem({ problem, command }: PluginInfo): void {
+	$('plugin-problem').hidden = !problem;
+	setText($('plugin-problem').querySelector('p')!, problem ?? '');
+	$('plugin-problem').querySelector<HTMLElement>('.command')!.hidden = !command;
+	setText($('plugin-problem').querySelector('code')!, command ?? '');
+}
+
+function openPlugin(id: string): void {
+	const plugin = snapshot.plugins.find((p) => p.id === id);
+	if (!plugin) return;
+	if (pluginsDialog.open) pluginsDialog.close();
+	setText($('plugin-title'), plugin.name);
+	setText($('plugin-description'), `${plugin.description} Version ${plugin.version}.`);
+	$('remove-plugin').textContent = 'Remove';
+	renderProblem(plugin);
+	void loadFields(plugin);
+	pluginDialog.showModal();
+}
+
+/** The app draws the forms, plugins only describe them. */
+async function loadFields({ id, problem }: PluginInfo): Promise<void> {
+	const current = (shown = { id, problem });
+	formError(pluginForm, '');
+	showFields([]);
+	if (problem) return;
+	try {
+		const loaded = await vpn.pluginSettings(id);
+		if (shown === current) showFields(loaded);
+	} catch (error) {
+		if (shown === current) formError(pluginForm, (error as Error).message);
+	}
+}
+
+function showFields(next: Field[]): void {
+	fields = next;
+	pluginForm.querySelector<HTMLElement>('.primary')!.hidden = !fields.length;
+	$('plugin-fields').replaceChildren(...fields.map(toElement));
+}
+
+function toElement(f: Field): HTMLElement {
+	const label = document.createElement('label');
+	label.className = f.type === 'checkbox' ? 'check' : 'field';
+	const input = document.createElement(f.type === 'select' || f.type === 'textarea' ? f.type : 'input');
+	input.name = f.name;
+	if (f.type === 'checkbox') {
+		(input as HTMLInputElement).type = 'checkbox';
+		(input as HTMLInputElement).checked = !!f.value;
+	} else if (f.type === 'select') {
+		for (const option of f.options) (input as HTMLSelectElement).add(new Option(String(option.label), String(option.value)));
+		input.value = String(f.value);
+	} else {
+		input.value = String(f.value ?? '');
+		(input as HTMLInputElement | HTMLTextAreaElement).placeholder = String(f.placeholder ?? '');
+		input.spellcheck = false;
+		if (f.type === 'textarea') (input as HTMLTextAreaElement).rows = 3;
+	}
+	const text = document.createElement('span');
+	text.textContent = f.label;
+	const hint = document.createElement('small');
+	hint.textContent = f.hint ?? '';
+	if (f.type === 'checkbox') {
+		text.append(hint);
+		label.append(input, text);
+	} else label.append(text, input, hint);
+	return label;
+}
+
+onSubmit('form-plugin', async (form) => {
+	await vpn.savePlugin(shown!.id, Object.fromEntries(fields.map((f) => {
+		const input = field(form, f.name);
+		return [f.name, f.type === 'checkbox' ? input.checked : input.value];
+	})));
+});
+
+$('plugins').addEventListener('click', () => {
+	formError(pluginsDialog, '');
+	pluginsDialog.showModal();
+});
+
+$('install').addEventListener('click', async () => {
+	formError(pluginsDialog, '');
+	try {
+		const id = await vpn.installPlugin();
+		if (!id) return;
+		update(await vpn.snapshot());
+		openPlugin(id);
+	} catch (error) {
+		formError(pluginsDialog, (error as Error).message);
+	}
+});
+
+$('copy').addEventListener('click', async () => {
+	await navigator.clipboard.writeText($('plugin-problem').querySelector('code')!.textContent!);
+	$('copy').textContent = 'Copied';
+	setTimeout(() => ($('copy').textContent = 'Copy'), 2000);
+});
+
+$('remove-plugin').addEventListener('click', async () => {
+	const button = $('remove-plugin');
+	if (button.textContent === 'Remove') {
+		button.textContent = 'Really remove?';
+		return;
+	}
+	try {
+		await vpn.removePlugin(shown!.id);
+		pluginDialog.close();
+	} catch (error) {
+		formError(pluginForm, (error as Error).message);
 	}
 });
 

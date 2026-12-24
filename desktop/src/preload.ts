@@ -20,6 +20,10 @@ const api = {
 	addOpenConnect: invoke('addOpenConnect'),
 	change: invoke('change'),
 	remove: invoke('remove'),
+	installPlugin: invoke('installPlugin'),
+	removePlugin: invoke('removePlugin'),
+	pluginSettings: invoke('pluginSettings'),
+	savePlugin: invoke('savePlugin'),
 } as Api;
 
 contextBridge.exposeInMainWorld('vpn', api);

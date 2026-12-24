@@ -6,7 +6,8 @@ import { isIPv4, isIPv6 } from 'node:net';
 import { userInfo } from 'node:os';
 import { promisify } from 'node:util';
 import { Message, MessageType, systemBus, Variant, type MessageBus } from '@jellybrick/dbus-next';
-import type { Changes, Connection, OpenConnect, State } from './types.ts';
+import type { Listed, Source } from './switcher.ts';
+import type { Changes, OpenConnect, State } from './types.ts';
 import { parseWireGuard, routesAll, type WireGuardConfig } from './wireguard.ts';
 
 const NM = 'org.freedesktop.NetworkManager';
@@ -42,7 +43,7 @@ interface Active {
 	state: number;
 }
 
-interface Profile extends Omit<Connection, 'label'> {
+interface Profile extends Listed {
 	path: string;
 	interfaceName?: string;
 }
@@ -63,12 +64,10 @@ async function nmcli(...args: string[]): Promise<string> {
  * Talks to NetworkManager, which stores and runs the VPN connections.
  * Emits "change" whenever something about them may have changed.
  */
-export class NetworkManager extends EventEmitter<{ change: [] }> {
+export class NetworkManager extends EventEmitter<{ change: [] }> implements Source {
 	private bus: MessageBus;
 	private reasons = new Map<string, number>();
-	/** Number of the latest connect or disconnect, older ones give up when a newer one starts. */
-	private operation = 0;
-	/** The latest request to start a connection, it must be visible before the next operation looks for active ones. */
+	/** The latest request to start a connection, it must be visible before a disconnect looks for active ones. */
 	private activation: Promise<unknown> = Promise.resolve();
 
 	constructor() {
@@ -133,7 +132,16 @@ export class NetworkManager extends EventEmitter<{ change: [] }> {
 		return all.filter((a) => a !== null);
 	}
 
-	async list(): Promise<Profile[]> {
+	async list(): Promise<Listed[]> {
+		return Promise.all(
+			(await this.profiles()).map(async ({ path: _, interfaceName, ...connection }) => {
+				if (connection.state === 'on' && interfaceName) connection.traffic = await readTraffic(interfaceName);
+				return connection;
+			}),
+		);
+	}
+
+	private async profiles(): Promise<Profile[]> {
 		const [paths, active] = await Promise.all([
 			this.call(SETTINGS, `${NM}.Settings`, 'ListConnections') as Promise<string[]>,
 			this.active(),
@@ -150,46 +158,19 @@ export class NetworkManager extends EventEmitter<{ change: [] }> {
 		return all.filter((p) => p !== null).sort((a, b) => a.name.localeCompare(b.name));
 	}
 
-	private async find(uuid: string): Promise<Profile> {
-		const profile = (await this.list()).find((p) => p.uuid === uuid);
+	private async find(id: string): Promise<Profile> {
+		const profile = (await this.profiles()).find((p) => p.id === id);
 		if (!profile) throw new Error('This connection no longer exists.');
 		return profile;
 	}
 
-	/** Disconnects the current VPN and connects to another one. If that fails, the previous one is restored. */
-	async connect(uuid: string): Promise<void> {
-		const operation = ++this.operation;
-		const target = await this.find(uuid);
-		await this.activation.catch(() => {});
-		const previous = await this.active();
-		if (previous.some((a) => a.uuid === uuid && a.state === ACTIVATED) && previous.length === 1) return;
-
-		await this.deactivate(previous);
-		if (operation !== this.operation) return;
-		try {
-			await this.activate(target);
-		} catch (error) {
-			if (operation !== this.operation) return;
-			let restored = '';
-			for (const { uuid: old, state } of previous) {
-				if (old === uuid || state !== ACTIVATED) continue;
-				try {
-					const profile = await this.find(old);
-					if (operation !== this.operation) return;
-					await this.activate(profile);
-					restored = ` You are connected to ${profile.name} again.`;
-				} catch {
-					restored = ' The previous VPN could not be restored, you are not connected to a VPN.';
-				}
-			}
-			throw new Error((error as Error).message + restored);
-		}
+	async connect(id: string): Promise<void> {
+		await this.activate(await this.find(id));
 	}
 
-	async disconnect(): Promise<void> {
-		this.operation++;
+	async disconnect(id: string): Promise<void> {
 		await this.activation.catch(() => {});
-		await this.deactivate(await this.active());
+		await this.deactivate((await this.active()).filter((a) => a.uuid === id));
 	}
 
 	private async activate(profile: Profile): Promise<void> {
@@ -239,7 +220,7 @@ export class NetworkManager extends EventEmitter<{ change: [] }> {
 	/** Adds a WireGuard configuration and returns warnings for the user. */
 	async addWireGuard(name: string, text: string): Promise<{ uuid: string; warnings: string[] }> {
 		const config = parseWireGuard(text);
-		const used = new Set((await this.list()).map((p) => p.interfaceName));
+		const used = new Set((await this.profiles()).map((p) => p.interfaceName));
 		const uuid = await this.add(name, 'wireguard', wireGuardSettings(config), interfaceName(name, used));
 		return { uuid, warnings: config.warnings };
 	}
@@ -291,8 +272,8 @@ export class NetworkManager extends EventEmitter<{ change: [] }> {
 	}
 
 	/** Uses nmcli because it keeps the stored secrets, a plain D-Bus update would erase them. */
-	async change(uuid: string, { name, split, server, protocol }: Changes): Promise<void> {
-		const { kind } = await this.find(uuid);
+	async change(id: string, { name, split, server, protocol }: Changes): Promise<void> {
+		const { kind } = await this.find(id);
 		const args = ['connection.id', name];
 		if (kind !== 'wireguard' && split !== undefined) {
 			const value = split ? 'yes' : 'no';
@@ -302,11 +283,11 @@ export class NetworkManager extends EventEmitter<{ change: [] }> {
 			if (server) args.push('+vpn.data', `gateway=${server}`);
 			if (protocol) args.push('+vpn.data', `protocol=${protocol}`);
 		}
-		await nmcli('connection', 'modify', uuid, ...args);
+		await nmcli('connection', 'modify', id, ...args);
 	}
 
-	async remove(uuid: string): Promise<void> {
-		await this.call((await this.find(uuid)).path, PROFILE, 'Delete');
+	async remove(id: string): Promise<void> {
+		await this.call((await this.find(id)).path, PROFILE, 'Delete');
 	}
 }
 
@@ -318,7 +299,8 @@ function toProfile(path: string, settings: Settings, active: Active[]): Profile 
 	const uuid: string = get('connection', 'uuid');
 	const base = {
 		path,
-		uuid,
+		id: uuid,
+		role: 'tunnel' as const,
 		name: get('connection', 'id') as string,
 		state: STATES[active.find((a) => a.uuid === uuid)?.state ?? 0] ?? 'off',
 	};
@@ -418,7 +400,7 @@ export function ipv6Bytes(ip: string): Buffer {
 }
 
 /** Bytes transferred since the interface was created, that is since connecting. */
-export async function readTraffic(iface: string): Promise<{ received: number; sent: number } | undefined> {
+async function readTraffic(iface: string): Promise<{ received: number; sent: number } | undefined> {
 	const read = async (file: string) => Number(await readFile(`/sys/class/net/${iface}/statistics/${file}`, 'utf8'));
 	try {
 		const [received, sent] = await Promise.all([read('rx_bytes'), read('tx_bytes')]);

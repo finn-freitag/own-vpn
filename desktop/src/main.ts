@@ -2,10 +2,14 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell, Tray } f
 import { readFileSync } from 'node:fs';
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { NetworkManager, readTraffic } from './nm.ts';
+import { NetworkManager } from './nm.ts';
+import { Plugins, type Plugin } from './plugins.ts';
+import { Switcher } from './switcher.ts';
 import type { Changes, Connection, OpenConnect, PickedFile, Snapshot } from './types.ts';
 
 const nm = new NetworkManager();
+const switcher = new Switcher([nm], () => void refresh());
+const plugins = new Plugins(path.join(process.env.XDG_DATA_HOME || path.join(app.getPath('home'), '.local/share'), 'own-vpn'));
 const labelsFile = path.join(app.getPath('userData'), 'labels.json');
 let labels: Record<string, string> = {};
 let window: BrowserWindow | undefined;
@@ -14,24 +18,21 @@ let quitting = false;
 
 // ---- State ----
 
-let latest: Snapshot = { connections: [] };
+let latest: Snapshot = { connections: [], plugins: [] };
 /** Per connection: when the server was last heard, to notice when it stops answering */
 const heard = new Map<string, { received: number; sent: number; at: number }>();
 
 async function takeSnapshot(): Promise<Snapshot> {
 	try {
-		const connections = await Promise.all(
-			(await nm.list()).map(async ({ path: _, interfaceName, ...profile }): Promise<Connection> => {
-				const connection: Connection = { ...profile, label: labels[profile.uuid] ?? defaultLabel(profile.name) };
-				if (profile.state === 'on' && interfaceName) connection.traffic = await readTraffic(interfaceName);
-				connection.silent = isSilent(connection);
-				return connection;
-			}),
-		);
-		return { connections };
+		const connections = (await switcher.list()).map((listed): Connection => {
+			const connection: Connection = { ...listed, label: labels[listed.id] ?? defaultLabel(listed.name) };
+			connection.silent = isSilent(connection);
+			return connection;
+		});
+		return { connections, plugins: plugins.installed.map((p) => p.info) };
 	} catch (error) {
 		console.error(error);
-		return { connections: [], problem: 'NetworkManager is not running. Own VPN needs it to manage connections.' };
+		return { connections: [], plugins: plugins.installed.map((p) => p.info), problem: 'NetworkManager is not running. Own VPN needs it to manage connections.' };
 	}
 }
 
@@ -39,14 +40,14 @@ async function takeSnapshot(): Promise<Snapshot> {
  * WireGuard has no real "connected" state, so an unreachable server looks like a working connection.
  * If we keep sending but hear nothing, tell the user. A healthy server is heard at least every two minutes.
  */
-function isSilent({ uuid, traffic }: Connection): boolean {
+function isSilent({ id, traffic }: Connection): boolean {
 	if (!traffic) {
-		heard.delete(uuid);
+		heard.delete(id);
 		return false;
 	}
-	const last = heard.get(uuid);
+	const last = heard.get(id);
 	if (!last || traffic.received !== last.received) {
-		heard.set(uuid, { ...traffic, at: Date.now() });
+		heard.set(id, { ...traffic, at: Date.now() });
 		return false;
 	}
 	const limit = traffic.received === 0 ? 6_000 : 180_000;
@@ -68,6 +69,7 @@ function refresh(): Promise<void> {
 		do {
 			again = false;
 			latest = await takeSnapshot();
+			if (plugins.shareDns(latest.connections)) again = true;
 			window?.webContents.send('snapshot', latest);
 			updateTray();
 		} while (again);
@@ -85,9 +87,9 @@ async function loadLabels(): Promise<void> {
 	}
 }
 
-async function setLabel(uuid: string, label: string | undefined): Promise<void> {
-	if (label) labels[uuid] = label.slice(0, 3);
-	else delete labels[uuid];
+async function setLabel(id: string, label: string | undefined): Promise<void> {
+	if (label) labels[id] = label.slice(0, 3);
+	else delete labels[id];
 	await mkdir(path.dirname(labelsFile), { recursive: true });
 	await writeFile(`${labelsFile}.tmp`, JSON.stringify(labels, null, '\t'));
 	await rename(`${labelsFile}.tmp`, labelsFile);
@@ -131,27 +133,31 @@ let trayState = '';
 
 function updateTray(): void {
 	const { connections } = latest;
-	const current = connections.find((c) => c.state !== 'off');
+	const tunnels = connections.filter((c) => c.role === 'tunnel');
+	const others = [connections.filter((c) => c.role === 'network'), connections.filter((c) => c.role === 'filter')];
+	const current = tunnels.find((c) => c.state !== 'off');
 	// Rebuilding the menu closes it on some desktops, so only do that if something visible changed.
-	const state = JSON.stringify(connections.map((c) => [c.uuid, c.name, c.state]));
+	const state = JSON.stringify(connections.map((c) => [c.id, c.name, c.state, c.role]));
 	if (!tray || state === trayState) return;
 	trayState = state;
 
 	tray.setImage(trayImage(current?.state === 'on'));
 	tray.setToolTip(current?.state === 'on' ? `Connected to ${current.name}` : 'Not connected');
+	const item = (c: Connection) => ({
+		label: c.name,
+		type: 'checkbox' as const,
+		checked: c.state === 'on',
+		click: () => {
+			trayState = ''; // the click toggled the check mark, set it to the real state again
+			void fromTray(c.state === 'on' ? switcher.disconnect(c.id) : switcher.connect(c.id));
+		},
+	});
 	tray.setContextMenu(
 		Menu.buildFromTemplate([
-			...connections.map((c) => ({
-				label: c.name,
-				type: 'checkbox' as const,
-				checked: c.state === 'on',
-				click: () => {
-					trayState = ''; // the click toggled the check mark, set it to the real state again
-					void fromTray(c.state === 'on' ? nm.disconnect() : nm.connect(c.uuid));
-				},
-			})),
+			...tunnels.map(item),
+			...others.filter((list) => list.length).flatMap((list) => [{ type: 'separator' as const }, ...list.map(item)]),
 			{ type: 'separator' },
-			{ label: 'Disconnect', enabled: !!current, click: () => void fromTray(nm.disconnect()) },
+			{ label: 'Disconnect', enabled: !!current, click: () => void fromTray(switcher.disconnect()) },
 			{ label: 'Open Own VPN', click: showWindow },
 			{ label: 'Quit', click: () => app.quit() },
 		]),
@@ -202,8 +208,8 @@ const requests = {
 		await refresh();
 		return latest;
 	},
-	connect: (uuid: string) => nm.connect(String(uuid)),
-	disconnect: () => nm.disconnect(),
+	connect: (id: string) => switcher.connect(String(id)),
+	disconnect: (id?: string) => switcher.disconnect(id === undefined ? undefined : String(id)),
 	pickFile: async (): Promise<PickedFile | null> => {
 		const { filePaths } = await dialog.showOpenDialog(window!, {
 			title: 'Choose a VPN configuration',
@@ -235,21 +241,63 @@ const requests = {
 			protocol: cleanProtocol(vpn.protocol),
 		});
 	},
-	change: async (uuid: string, changes: Changes) => {
-		await nm.change(String(uuid), {
+	change: async (id: string, changes: Changes) => {
+		await nm.change(String(id), {
 			name: cleanName(changes.name),
 			label: '',
 			...(changes.split !== undefined && { split: !!changes.split }),
 			...(changes.server !== undefined && { server: cleanServer(changes.server) }),
 			...(changes.protocol !== undefined && { protocol: cleanProtocol(changes.protocol) }),
 		});
-		await setLabel(String(uuid), String(changes.label).trim());
+		await setLabel(String(id), String(changes.label).trim());
 	},
-	remove: async (uuid: string) => {
-		await nm.remove(String(uuid));
-		await setLabel(String(uuid), undefined);
+	remove: async (id: string) => {
+		await nm.remove(String(id));
+		await setLabel(String(id), undefined);
 	},
+	installPlugin: async (): Promise<string | null> => {
+		const { filePaths } = await dialog.showOpenDialog(window!, {
+			title: 'Choose a plugin',
+			filters: [
+				{ name: 'Plugin', extensions: ['tar.gz', 'tgz', 'gz'] },
+				{ name: 'All files', extensions: ['*'] },
+			],
+			properties: ['openFile'],
+		});
+		if (!filePaths[0]) return null;
+		const plugin = await plugins.install(
+			filePaths[0],
+			async ({ name, version }) => {
+				const { response } = await dialog.showMessageBox(window!, {
+					type: 'warning',
+					message: `Install the plugin ${name} ${version}?`,
+					detail: 'Plugins are programs that run with your user rights. They can read your files, including the keys of your VPNs. Only install plugins from people you trust.',
+					buttons: ['Cancel', 'Install'],
+					defaultId: 0,
+					cancelId: 0,
+				});
+				return response === 1;
+			},
+			(old) => switcher.remove(old),
+		);
+		if (plugin) usePlugin(plugin);
+		return plugin?.manifest.id ?? null;
+	},
+	removePlugin: async (id: string) => {
+		const plugin = plugins.find(String(id));
+		// Nothing could end its connections later. A broken plugin must still be removable.
+		for (const { id, state } of await plugin.list()) if (state !== 'off') await switcher.disconnect(id).catch(console.error);
+		switcher.remove(plugin);
+		await plugins.remove(String(id));
+	},
+	pluginSettings: (id: string) => plugins.find(String(id)).settings(),
+	savePlugin: (id: string, values: Record<string, string | boolean>) => plugins.find(String(id)).save(values),
 };
+
+function usePlugin(plugin: Plugin): void {
+	plugin.on('open', (url) => void shell.openExternal(url)); // only http and https, checked by the plugin class
+	switcher.add(plugin);
+}
 
 // ---- Start ----
 
@@ -258,7 +306,11 @@ if (!app.requestSingleInstanceLock()) {
 } else {
 	app.on('second-instance', showWindow);
 	app.on('before-quit', () => (quitting = true));
-	app.on('will-quit', () => nm.stop()); // the VPN itself stays connected
+	app.on('will-quit', () => {
+		// the VPN itself stays connected
+		nm.stop();
+		void plugins.stop();
+	});
 	app.on('window-all-closed', () => {});
 
 	for (const [name, handler] of Object.entries(requests)) {
@@ -284,11 +336,12 @@ if (!app.requestSingleInstanceLock()) {
 			]),
 		);
 		await loadLabels();
+		await plugins.load();
+		plugins.installed.forEach(usePlugin);
 		tray = new Tray(trayImage(false));
 		tray.on('click', showWindow);
 		if (!process.argv.includes('--hidden')) showWindow();
 
-		nm.on('change', () => void refresh());
 		await nm.start().catch((error) => console.error(error));
 		await refresh();
 		setInterval(() => {

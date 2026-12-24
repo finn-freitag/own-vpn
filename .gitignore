@@ -3,3 +3,7 @@ desktop/dist/
 desktop/release/
 result
 .env
+plugins/release/
+plugins/*/helper-*
+plugins/tor/tor-*
+plugins/*/licenses.txt

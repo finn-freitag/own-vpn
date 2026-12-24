@@ -21,11 +21,20 @@
 
 	<main>
 		<ul id="list"></ul>
+		<section id="networks" aria-labelledby="networks-title" hidden>
+			<h2 id="networks-title">Networks</h2>
+			<ul id="network-list"></ul>
+		</section>
+		<section id="filters" aria-labelledby="filters-title" hidden>
+			<h2 id="filters-title">Filters</h2>
+			<ul id="filter-list"></ul>
+		</section>
 		<p id="empty" hidden>No VPN yet. Add the configuration that your server created for this computer.</p>
 	</main>
 
 	<footer>
 		<button id="add" class="primary">Add VPN</button>
+		<button id="plugins">Plugins</button>
 	</footer>
 
 	<dialog id="add-dialog" aria-labelledby="add-title">
@@ -109,6 +118,46 @@
 			</div>
 		</form>
 	</dialog>
+
+	<dialog id="plugins-dialog" aria-labelledby="plugins-title">
+		<h2 id="plugins-title">Plugins</h2>
+		<ul id="plugin-list"></ul>
+		<p class="hint" id="no-plugins">Plugins add other kinds of connections.</p>
+		<p class="form-error" role="alert" hidden></p>
+		<div class="buttons">
+			<button type="button" id="install">Install from file…</button>
+			<span class="space"></span>
+			<button type="button" data-close>Close</button>
+		</div>
+	</dialog>
+
+	<dialog id="plugin-dialog" aria-labelledby="plugin-title">
+		<h2 id="plugin-title"></h2>
+		<form id="form-plugin">
+			<p class="hint" id="plugin-description"></p>
+			<div id="plugin-problem" hidden>
+				<p></p>
+				<div class="command"><code></code><button type="button" id="copy">Copy</button></div>
+			</div>
+			<div id="plugin-fields"></div>
+			<p class="form-error" role="alert" hidden></p>
+			<div class="buttons">
+				<button type="button" id="remove-plugin" class="danger">Remove</button>
+				<span class="space"></span>
+				<button type="button" data-close>Close</button>
+				<button class="primary">Save</button>
+			</div>
+		</form>
+	</dialog>
+
+	<template id="plugin-item">
+		<li>
+			<button class="connection">
+				<span class="text"><span class="name"></span><span class="sub"></span></span>
+				<span class="state"></span>
+			</button>
+		</li>
+	</template>
 
 	<template id="item">
 		<li>
