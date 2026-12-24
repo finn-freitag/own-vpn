@@ -1,0 +1,8 @@
+{
+	"api": 1,
+	"id": "tor",
+	"name": "Tor",
+	"version": "1.0.0",
+	"description": "Send all traffic through the Tor network. This hides your address, but it does not make you anonymous like Tor Browser does.",
+	"run": "plugin.mjs"
+}

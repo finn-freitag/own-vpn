@@ -4,9 +4,9 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-    paths: ["desktop/**", "server/**", ".github/workflows/desktop.yml"]
+    paths: ["desktop/**", "plugins/**", "server/**", ".github/workflows/desktop.yml"]
   pull_request:
-    paths: ["desktop/**", "server/**", ".github/workflows/desktop.yml"]
+    paths: ["desktop/**", "plugins/**", "server/**", ".github/workflows/desktop.yml"]
   workflow_dispatch:
 
 permissions:
@@ -30,6 +30,13 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run check
       - run: npm test
+      - run: node --test ../plugins/test/*.test.mjs
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: plugins/go.mod
+          cache-dependency-path: plugins/go.sum
+      - run: go vet ./... && go test ./...
+        working-directory: plugins
       - run: npm run dist -- --dir
 
       - name: Set up NetworkManager
@@ -63,7 +70,7 @@ jobs:
   package:
     needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -82,6 +89,17 @@ jobs:
             desktop/release/*.deb
             desktop/release/*.rpm
           if-no-files-found: error
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: plugins/go.mod
+          cache-dependency-path: plugins/go.sum
+      - uses: cachix/install-nix-action@v31
+      - run: ../plugins/pack.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plugins
+          path: plugins/release/*.tar.gz
+          if-no-files-found: error
 
   release:
     needs: package
@@ -96,7 +114,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: packages
+          pattern: "{packages,plugins}"
+          merge-multiple: true
           path: packages
       - run: gh release create "$GITHUB_REF_NAME" packages/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
         env:

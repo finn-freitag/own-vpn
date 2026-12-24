@@ -100,6 +100,18 @@ The app runs on Linux with NetworkManager, which is the default on most desktops
 - **Switch:** click a VPN, in the window or in the tray menu. The app disconnects the current VPN first. If the new one fails, it goes back to the previous one.
 - **Only reach the intranet:** edit the university VPN and enable *Only use for the VPN's own network*, so that everything else keeps using your normal connection.
 
+### Plugins
+
+Plugins add other kinds of connections. Download one from the [latest release](https://github.com/finn-freitag/own-vpn/releases/latest), choose *Plugins* → *Install from file…* and select it. A plugin is a program that can read your files, so only install plugins from people you trust.
+
+- **Tailscale** (`own-vpn-plugin-tailscale-*.tar.gz`): join your tailnet, next to any other VPN, and send all traffic through one of its exit nodes. Needs [Tailscale](https://tailscale.com/download/linux) on your computer, the plugin tells you what else to do. Your own login server, such as Headscale, works too. Exit nodes of the Mullvad add-on are not listed.
+- **DNS rules** (`own-vpn-plugin-dns-rules-*.tar.gz`): block domains or allow only some, load blocklists from the internet, and lead domains to other addresses. It works together with every VPN, and still asks the VPN's DNS server. The rules keep working when you close the app, but are off after you log out or restart. Programs with their own DNS, such as browsers with *secure DNS* turned on, ignore them.
+- **Tor** (`own-vpn-plugin-tor-*.tar.gz`): send all traffic and DNS queries through the Tor network. Tor itself is included. If it crashes, nothing gets out until it is back or you disconnect. Tor only transports TCP, so calls, some games and ping do not work, and other networks such as Tailscale are disconnected. It is off after you log out or restart. **This hides your address, but it does not make you anonymous:** your browser and your programs can still be recognized. For that, use [Tor Browser](https://www.torproject.org/download/).
+
+To write your own, see [plugins/README.md](plugins/README.md).
+
+### Good to know
+
 The app has no background service and no account. NetworkManager stores and runs the connections, so they also appear in your system settings, stay connected when you close the app, and still work if you uninstall it.
 
 While switching, your computer uses its normal internet connection for a moment. The app is not a kill switch.
@@ -113,6 +125,10 @@ cd desktop
 npm install
 npm start
 npm run check && npm test
+
+node --test plugins/test/*.test.mjs   # in the main folder
+(cd plugins && go test ./...)
+plugins/pack.sh                       # packs the plugins into plugins/release/, needs Go and Nix
 ```
 
 On NixOS, run `nix develop` first and use `npm install --ignore-scripts`.
