@@ -1,0 +1,8 @@
+{
+	"api": 1,
+	"id": "tailscale",
+	"name": "Tailscale",
+	"version": "1.0.0",
+	"description": "Join your tailnet and use its exit nodes.",
+	"run": "plugin.mjs"
+}
