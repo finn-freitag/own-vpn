@@ -14,7 +14,7 @@
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
-          packages = with pkgs; [ nodejs_24 electron shellcheck actionlint ];
+          packages = with pkgs; [ nodejs_24 electron go shellcheck actionlint ];
           # The Electron from npm does not run on NixOS.
           ELECTRON_OVERRIDE_DIST_PATH = "${pkgs.electron}/bin";
         };
