@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ipv4Number, ipv6Bytes, wireGuardSettings } from '../src/nm.ts';
-import { parseWireGuard } from '../src/wireguard.ts';
+import { Variant } from '@jellybrick/dbus-next';
+import { ipv4Number, killSwitchProfile, linkProfile, wireGuardSettings, withSecrets, type Link, type Settings } from '../src/profiles.ts';
+import { cleanOptions, defaultOptions, ipv6Bytes, parseWireGuard } from '../src/wireguard.ts';
 
 const KEY = 'yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=';
 const full = `
@@ -74,4 +75,100 @@ test('converts addresses for NetworkManager', () => {
 	assert.equal(ipv6Bytes('::ffff:1.2.3.4').toString('hex'), '00000000000000000000ffff01020304');
 	assert.equal(ipv6Bytes('::').toString('hex'), '0'.repeat(32));
 	assert.equal(ipv6Bytes('1:2:3:4:5:6:7:8').toString('hex'), '00010002000300040005000600070008');
+});
+
+const config = (allowed: string, extra = '') =>
+	`${extra}\n[Interface]\nPrivateKey = ${KEY}\nAddress = 10.0.0.2/32, fd00::2/128\nDNS = 10.0.0.1, fritz.box\n[Peer]\nPublicKey = ${KEY}\nPresharedKey = ${KEY}\nEndpoint = vpn.test:51820\nAllowedIPs = ${allowed}\n`;
+
+test('reads the address for HTTPS from a comment', () => {
+	assert.equal(parseWireGuard(config('0.0.0.0/0', '# Fallback = https://vpn.test:8443/abc')).fallback, 'https://vpn.test:8443/abc');
+	assert.equal(parseWireGuard(config('0.0.0.0/0', '# Fallback is great')).fallback, undefined);
+	assert.throws(() => parseWireGuard(config('0.0.0.0/0', '# Fallback = http://vpn.test/abc')), /has to look like/);
+});
+
+test('recognizes private networks', () => {
+	assert.equal(defaultOptions(['0.0.0.0/0'], []).role, 'tunnel');
+	assert.equal(defaultOptions(['0.0.0.0/1', '128.0.0.0/1'], []).role, 'tunnel');
+	assert.deepEqual(defaultOptions(['192.168.178.0/24', '0.0.0.0/0'], ['~', 'fritz.box']), {
+		role: 'tunnel', networks: ['192.168.178.0/24'], domains: ['fritz.box'], via: '', https: 'never', httpsUrl: '',
+	});
+	assert.equal(defaultOptions(['192.168.178.0/24'], []).role, 'network');
+});
+
+test('checks the options of the user', () => {
+	const raw = { role: 'network' as const, networks: ['192.168.178.7/24, fd00:1::/64'], domains: ['~Fritz.box *.lan'], via: 'x', https: 'never' as const, httpsUrl: '' };
+	assert.deepEqual(cleanOptions(raw), { ...raw, networks: ['192.168.178.0/24', 'fd00:1::/64'], domains: ['fritz.box', 'lan'], via: '' });
+	assert.throws(() => cleanOptions({ ...raw, networks: [''] }), /Enter the addresses/);
+	assert.throws(() => cleanOptions({ ...raw, networks: ['0.0.0.0/0'] }), /all addresses/);
+	assert.throws(() => cleanOptions({ ...raw, networks: ['192.168.178.0/33'] }), /not a valid address/);
+	assert.throws(() => cleanOptions({ ...raw, https: 'auto' }), /Enter the address for HTTPS/);
+	assert.throws(() => cleanOptions({ ...raw, https: 'auto', httpsUrl: 'https://vpn.test' }), /has to look like/);
+});
+
+/** Rules and routes of a profile in the notation of "ip" */
+function routing(profile: Settings, family: 'ipv4' | 'ipv6' = 'ipv4'): string[] {
+	const plain = (key: string) => ((profile[family]![key]?.value ?? []) as Record<string, { value: unknown }>[]).map((d) => Object.fromEntries(Object.entries(d).map(([k, v]) => [k, v.value])));
+	return [
+		...plain('routing-rules').map((r) => `${r.priority}${r.invert ? ' unmarked' : ''}${r.to ? ` to ${r.to}/${r['to-len']}` : ''}${r['dport-start'] ? ` port ${r['dport-start']}` : ''}${'suppress-prefixlength' in r ? ' specific' : ''} table ${r.table}`),
+		...plain('route-data').map((r) => `${r.type ?? 'route'} ${r.dest}/${r.prefix}${r.table ? ` table ${r.table}` : ''}`),
+	];
+}
+const original = (allowed: string): Settings => ({
+	...wireGuardSettings(parseWireGuard(config(allowed))),
+	connection: { id: new Variant('s', 'Home'), 'interface-name': new Variant('s', 'wg-home') },
+});
+const link = (allowed: string, rest: Partial<Link>): Link => ({
+	original: original(allowed), kind: 'tunnel', origin: 'id', username: 'me', lan: true, killSwitch: false, endpoints: [{ address: '203.0.113.1', port: 51820 }], ...rest,
+});
+
+test('a tunnel takes everything that is not marked', () => {
+	const profile = linkProfile(link('0.0.0.0/0, ::/0', { https: { address: '203.0.113.1', port: 443 } }));
+	assert.deepEqual(routing(profile), [
+		'29990 to 203.0.113.1/32 port 443 table 254', '30000 specific table 254', '30001 unmarked table 39260', 'route 0.0.0.0/0 table 39260',
+	]);
+	assert.deepEqual(routing(profile, 'ipv6'), ['30000 specific table 254', '30001 unmarked table 39260', 'route ::/0 table 39260']);
+	assert.deepEqual(profile.ipv4!['dns-search']!.value, ['~', 'fritz.box']);
+	const peer = profile.wireguard!.peers!.value[0];
+	assert.deepEqual([peer.endpoint.value, peer['preshared-key'].value], ['203.0.113.1:51820', KEY]);
+	assert.equal(linkProfile(link('0.0.0.0/0', {}), 5000).wireguard!.peers!.value[0].endpoint.value, '127.0.0.1:5000');
+	assert.ok(!routing(linkProfile(link('0.0.0.0/0', { lan: false }))).some((r) => r.includes('specific')), 'the local network can be blocked');
+});
+
+test('a private network only takes its own addresses and domains', () => {
+	const profile = linkProfile(link('0.0.0.0/0, ::/0', { kind: 'network', networks: ['192.168.178.0/24'], domains: ['fritz.box'] }));
+	assert.deepEqual(routing(profile), ['29991 to 192.168.178.0/24 table 254', 'route 192.168.178.0/24']);
+	assert.deepEqual(routing(profile, 'ipv6'), []);
+	assert.deepEqual(profile.ipv4!['dns-search']!.value, ['~fritz.box']);
+	assert.equal(linkProfile(link('0.0.0.0/0', { kind: 'network', networks: ['192.168.178.0/24'] })).ipv4!.dns, undefined);
+});
+
+test('the second of two VPNs never uses the direct way', () => {
+	const hop = linkProfile(link('0.0.0.0/0', { kind: 'hop', networks: ['203.0.113.2/32'] }));
+	assert.deepEqual(routing(hop), ['route 203.0.113.2/32']);
+	const second = linkProfile(link('0.0.0.0/0', { behind: 1420, endpoints: [{ address: '203.0.113.2', port: 1 }] }));
+	assert.ok(routing(second).includes('unreachable 203.0.113.2/32'));
+	assert.equal(second.wireguard!.mtu!.value, 1340);
+});
+
+test('the kill switch blocks both IP versions and names', () => {
+	const profile = killSwitchProfile({ mode: 'connected', lan: true }, ['203.0.113.1'], 1, 'me');
+	assert.deepEqual(routing(profile), ['30020 specific table 254', '30021 unmarked table 39262', 'unreachable 0.0.0.0/0 table 39262', 'route 203.0.113.1/32 table 39262']);
+	assert.deepEqual(routing(profile, 'ipv6'), ['30020 specific table 254', '30021 unmarked table 39262', 'unreachable ::/0 table 39262']);
+	assert.deepEqual(profile.ipv4!['dns-search']!.value, ['~']);
+	const strict = routing(killSwitchProfile({ mode: 'connected', lan: false }, [], 0, 'me'));
+	assert.deepEqual(strict, ['30011 unmarked table 39261', 'route 0.0.0.0/0 table 39261']);
+	const noDns = original('0.0.0.0/0');
+	delete noDns.ipv4!.dns;
+	assert.ok(linkProfile({ ...link('0.0.0.0/0', { killSwitch: true }), original: noDns }).ipv4!.dns, 'DNS must go through the VPN');
+});
+
+test('puts profiles and their keys together', () => {
+	const all = original('0.0.0.0/0');
+	const { 'private-key': key, ...rest } = all.wireguard!;
+	const [{ 'preshared-key': psk, ...peer }] = rest.peers!.value;
+	const secrets = { wireguard: { 'private-key': key!, peers: new Variant('aa{sv}', [{ 'public-key': peer['public-key'], 'preshared-key': psk }]) } };
+	const merged = withSecrets({ ...all, wireguard: { ...rest, peers: new Variant('aa{sv}', [peer]) } }, secrets);
+	assert.equal(merged.wireguard!['private-key']!.value, KEY);
+	assert.equal(merged.wireguard!.peers!.value[0]['preshared-key'].value, KEY);
+	assert.equal(merged.wireguard!.peers!.value[0].endpoint.value, 'vpn.test:51820');
 });

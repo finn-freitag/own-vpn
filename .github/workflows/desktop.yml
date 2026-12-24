@@ -56,7 +56,8 @@ jobs:
         run: |
           docker build -q -t own-vpn:test ../server
           mkdir -p /tmp/screenshots
-          sudo env OWN_VPN_E2E=1 ELECTRON="$PWD/release/linux-unpacked/own-vpn" \
+          sudo loginctl enable-linger root # the connection over HTTPS is a service of the user
+          sudo env OWN_VPN_E2E=1 XDG_RUNTIME_DIR=/run/user/0 ELECTRON="$PWD/release/linux-unpacked/own-vpn" \
             xvfb-run -a -s "-screen 0 1280x1024x24" "$(which node)" test/e2e.ts own-vpn:test /tmp/screenshots
 
       - if: failure()

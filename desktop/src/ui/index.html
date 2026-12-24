@@ -12,6 +12,7 @@
 		<div>
 			<h1 id="headline" aria-live="polite">Not connected</h1>
 			<p id="detail"></p>
+			<p id="extras" hidden></p>
 		</div>
 		<button id="disconnect" hidden>Disconnect</button>
 	</header>
@@ -35,6 +36,7 @@
 	<footer>
 		<button id="add" class="primary">Add VPN</button>
 		<button id="plugins">Plugins</button>
+		<button id="settings">Settings</button>
 	</footer>
 
 	<dialog id="add-dialog" aria-labelledby="add-title">
@@ -102,6 +104,39 @@
 					<select name="protocol"></select>
 				</label>
 			</div>
+			<div id="wireguard-fields">
+				<label class="field">Use as
+					<select name="role">
+						<option value="tunnel">Main VPN, for all traffic</option>
+						<option value="network">Private network, next to a main VPN</option>
+					</select>
+				</label>
+				<label class="field" id="via-field">Connect through
+					<select name="via"></select>
+					<small>The first VPN sees your address, the second one sees the websites. Neither sees both.</small>
+				</label>
+				<div id="network-fields">
+					<label class="field">Addresses of the network
+						<input name="networks" placeholder="192.168.178.0/24" spellcheck="false">
+						<small>Only these use this VPN.</small>
+					</label>
+					<label class="field">Domains of the network
+						<input name="domains" placeholder="fritz.box" spellcheck="false">
+						<small>Optional. The DNS server of the network is asked for these names.</small>
+					</label>
+				</div>
+				<label class="field">Connect over HTTPS
+					<select name="https">
+						<option value="never">Never</option>
+						<option value="auto">If the server does not answer directly</option>
+						<option value="always">Always</option>
+					</select>
+				</label>
+				<label class="field" id="https-field">Address for HTTPS
+					<input name="httpsUrl" placeholder="https://vpn.example.com/SECRET" spellcheck="false">
+					<small>For networks that block VPNs. Your own server prints it as “Fallback” in the configuration.</small>
+				</label>
+			</div>
 			<label class="check" id="split-field">
 				<input type="checkbox" name="split">
 				<span>Only use for the VPN's own network
@@ -113,6 +148,32 @@
 			<div class="buttons">
 				<button type="button" id="remove" class="danger">Remove</button>
 				<span class="space"></span>
+				<button type="button" data-close>Cancel</button>
+				<button class="primary">Save</button>
+			</div>
+		</form>
+	</dialog>
+
+	<dialog id="settings-dialog" aria-labelledby="settings-title">
+		<h2 id="settings-title">Settings</h2>
+		<form id="form-settings">
+			<label class="field">Kill switch
+				<select name="mode">
+					<option value="off">Off</option>
+					<option value="connected">While a VPN is on</option>
+					<option value="always">Always</option>
+				</select>
+				<small id="mode-hint"></small>
+			</label>
+			<label class="check" id="lan-field">
+				<input type="checkbox" name="lan">
+				<span>Allow the local network
+					<small>For printers and other devices near you. Turn this off in networks that you do not trust.</small>
+				</span>
+			</label>
+			<p class="hint" id="kill-switch-hint">Works with WireGuard VPNs. A connected VPN restarts when you save.</p>
+			<p class="form-error" role="alert" hidden></p>
+			<div class="buttons">
 				<button type="button" data-close>Cancel</button>
 				<button class="primary">Save</button>
 			</div>

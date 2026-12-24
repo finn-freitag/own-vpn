@@ -2,13 +2,33 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell, Tray } f
 import { readFileSync } from 'node:fs';
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { setHttpsProgram } from './https-service.ts';
 import { NetworkManager } from './nm.ts';
 import { Plugins, type Plugin } from './plugins.ts';
-import { Switcher } from './switcher.ts';
-import type { Changes, Connection, OpenConnect, PickedFile, Snapshot } from './types.ts';
+import { Settings } from './settings.ts';
+import { Switcher, type Guard } from './switcher.ts';
+import type { Changes, Connection, KillSwitch, OpenConnect, PickedFile, Snapshot } from './types.ts';
+import { cleanOptions } from './wireguard.ts';
 
-const nm = new NetworkManager();
-const switcher = new Switcher([nm], () => void refresh());
+const settings = new Settings(path.join(app.getPath('userData'), 'settings.json'));
+const nm = new NetworkManager(settings);
+
+/**
+ * The kill switch only knows the packets of WireGuard. Other VPNs, including those of plugins, need the normal
+ * network to connect, so it ends for them.
+ */
+const guard: Guard = {
+	async expect(tunnel) {
+		const { mode } = settings.killSwitch;
+		if (mode === 'always' && tunnel && tunnel.kind !== 'wireguard') {
+			throw new Error(`The kill switch is set to always, and it only allows WireGuard VPNs. Change it in the settings to use ${tunnel.name}.`);
+		}
+		const block = mode === 'always' || (mode === 'connected' && tunnel?.kind === 'wireguard');
+		await (block ? nm.lock() : nm.unlock());
+	},
+	active: () => nm.locked(),
+};
+const switcher = new Switcher([nm], () => void refresh(), guard);
 const plugins = new Plugins(path.join(process.env.XDG_DATA_HOME || path.join(app.getPath('home'), '.local/share'), 'own-vpn'));
 const labelsFile = path.join(app.getPath('userData'), 'labels.json');
 let labels: Record<string, string> = {};
@@ -18,7 +38,7 @@ let quitting = false;
 
 // ---- State ----
 
-let latest: Snapshot = { connections: [], plugins: [] };
+let latest: Snapshot = { connections: [], plugins: [], killSwitch: { ...settings.killSwitch, active: false } };
 /** Per connection: when the server was last heard, to notice when it stops answering */
 const heard = new Map<string, { received: number; sent: number; at: number }>();
 
@@ -29,16 +49,18 @@ async function takeSnapshot(): Promise<Snapshot> {
 			connection.silent = isSilent(connection);
 			return connection;
 		});
-		return { connections, plugins: plugins.installed.map((p) => p.info) };
+		for (const c of connections) if (c.silent) otherWay(c);
+		return { connections, plugins: plugins.installed.map((p) => p.info), killSwitch: { ...settings.killSwitch, active: settings.killSwitch.mode !== 'off' && (await nm.locked()) } };
 	} catch (error) {
 		console.error(error);
-		return { connections: [], plugins: plugins.installed.map((p) => p.info), problem: 'NetworkManager is not running. Own VPN needs it to manage connections.' };
+		return { connections: [], plugins: plugins.installed.map((p) => p.info), killSwitch: { ...settings.killSwitch, active: false }, problem: 'NetworkManager is not running. Own VPN needs it to manage connections.' };
 	}
 }
 
 /**
  * WireGuard has no real "connected" state, so an unreachable server looks like a working connection.
- * If we keep sending but hear nothing, tell the user. A healthy server is heard at least every two minutes.
+ * If we keep sending but hear nothing, tell the user. A healthy server answers data after ten seconds at the latest.
+ * Without data, it is only heard every two minutes, while we send a few small packets to keep the connection open.
  */
 function isSilent({ id, traffic }: Connection): boolean {
 	if (!traffic) {
@@ -50,8 +72,18 @@ function isSilent({ id, traffic }: Connection): boolean {
 		heard.set(id, { ...traffic, at: Date.now() });
 		return false;
 	}
-	const limit = traffic.received === 0 ? 6_000 : 180_000;
-	return traffic.sent > (traffic.received === 0 ? 0 : last.sent) && Date.now() - last.at > limit;
+	const sent = traffic.sent - (traffic.received === 0 ? 0 : last.sent);
+	const limit = traffic.received === 0 ? 6_000 : sent > 400 ? 25_000 : 180_000;
+	return sent > 0 && Date.now() - last.at > limit;
+}
+
+const triedOtherWay = new Map<string, number>();
+
+/** The network may have changed since connecting, and the new one may block UDP, or HTTPS may not be needed any more. */
+function otherWay({ id, options }: Connection): void {
+	if (!options || Date.now() - (triedOtherWay.get(id) ?? 0) < 30_000) return;
+	triedOtherWay.set(id, Date.now());
+	void nm.tryOtherWay(id).catch((error) => console.error(error)).then(refresh);
 }
 
 const defaultLabel = (name: string) => name.replace(/[^\p{L}\p{N}]/gu, '').slice(0, 3).toUpperCase() || 'VPN';
@@ -70,7 +102,7 @@ function refresh(): Promise<void> {
 			again = false;
 			latest = await takeSnapshot();
 			if (plugins.shareDns(latest.connections)) again = true;
-			window?.webContents.send('snapshot', latest);
+			if (window && !window.isDestroyed()) window.webContents.send('snapshot', latest);
 			updateTray();
 		} while (again);
 	})().finally(() => (refreshing = undefined));
@@ -132,17 +164,19 @@ function showWindow(): void {
 let trayState = '';
 
 function updateTray(): void {
-	const { connections } = latest;
+	const { connections, killSwitch } = latest;
 	const tunnels = connections.filter((c) => c.role === 'tunnel');
 	const others = [connections.filter((c) => c.role === 'network'), connections.filter((c) => c.role === 'filter')];
 	const current = tunnels.find((c) => c.state !== 'off');
+	const blocked = killSwitch.active && !current;
+	const unblock = blocked && killSwitch.mode === 'connected';
 	// Rebuilding the menu closes it on some desktops, so only do that if something visible changed.
-	const state = JSON.stringify(connections.map((c) => [c.id, c.name, c.state, c.role]));
+	const state = JSON.stringify([blocked, unblock, connections.map((c) => [c.id, c.name, c.state, c.role])]);
 	if (!tray || state === trayState) return;
 	trayState = state;
 
 	tray.setImage(trayImage(current?.state === 'on'));
-	tray.setToolTip(current?.state === 'on' ? `Connected to ${current.name}` : 'Not connected');
+	tray.setToolTip(current?.state === 'on' ? `Connected to ${current.name}` : blocked ? 'Blocked by the kill switch' : 'Not connected');
 	const item = (c: Connection) => ({
 		label: c.name,
 		type: 'checkbox' as const,
@@ -157,7 +191,7 @@ function updateTray(): void {
 			...tunnels.map(item),
 			...others.filter((list) => list.length).flatMap((list) => [{ type: 'separator' as const }, ...list.map(item)]),
 			{ type: 'separator' },
-			{ label: 'Disconnect', enabled: !!current, click: () => void fromTray(switcher.disconnect()) },
+			{ label: unblock ? 'Unblock' : 'Disconnect', enabled: !!current || unblock, click: () => void fromTray(switcher.disconnect()) },
 			{ label: 'Open Own VPN', click: showWindow },
 			{ label: 'Quit', click: () => app.quit() },
 		]),
@@ -248,12 +282,25 @@ const requests = {
 			...(changes.split !== undefined && { split: !!changes.split }),
 			...(changes.server !== undefined && { server: cleanServer(changes.server) }),
 			...(changes.protocol !== undefined && { protocol: cleanProtocol(changes.protocol) }),
+			...(changes.options !== undefined && { options: cleanOptions(changes.options) }),
 		});
 		await setLabel(String(id), String(changes.label).trim());
 	},
 	remove: async (id: string) => {
 		await nm.remove(String(id));
 		await setLabel(String(id), undefined);
+	},
+	setKillSwitch: async ({ mode, lan }: KillSwitch) => {
+		const before = settings.killSwitch.mode;
+		settings.killSwitch = { mode: (['connected', 'always'] as const).find((m) => m === mode) ?? 'off', lan: !!lan };
+		await settings.save();
+		const tunnel = (await switcher.list()).find((c) => c.role === 'tunnel' && c.state === 'on');
+		if (mode === 'always') await nm.rememberAddresses(); // it cannot look them up any more later
+		if (tunnel?.kind === 'wireguard') await switcher.connect(tunnel.id, true);
+		else if (tunnel) {
+			if (mode === 'always') await switcher.disconnect();
+		} else if (before === 'connected' && mode === 'connected' && (await nm.locked())) await nm.lock(); // still blocks after a failure
+		else await guard.expect();
 	},
 	installPlugin: async (): Promise<string | null> => {
 		const { filePaths } = await dialog.showOpenDialog(window!, {
@@ -335,14 +382,18 @@ if (!app.requestSingleInstanceLock()) {
 				{ role: 'viewMenu' },
 			]),
 		);
+		setHttpsProgram(asset('https.cjs'));
 		await loadLabels();
+		await settings.load();
 		await plugins.load();
 		plugins.installed.forEach(usePlugin);
 		tray = new Tray(trayImage(false));
 		tray.on('click', showWindow);
 		if (!process.argv.includes('--hidden')) showWindow();
 
-		await nm.start().catch((error) => console.error(error));
+		await nm.start()
+			.then(() => (settings.killSwitch.mode === 'always' ? nm.lock() : settings.killSwitch.mode === 'off' ? nm.unlock() : undefined))
+			.catch((error) => console.error(error));
 		await refresh();
 		setInterval(() => {
 			if (latest.connections.some((c) => c.traffic)) void refresh();

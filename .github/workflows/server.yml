@@ -22,6 +22,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: shellcheck server/vpn server/test.sh
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: server/https/go.mod
+          cache: false
+      - run: go vet . && go test .
+        working-directory: server/https
       - run: server/test.sh
 
   publish:

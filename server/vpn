@@ -4,6 +4,7 @@
 #
 # State in /data:
 #   server.key               private key of this server
+#   https-token              secret path for connections over HTTPS
 #   ipv6-prefix              random private IPv6 prefix, e.g. fd12:3456:789a
 #   clients/NAME/id          number of the client, its address is SUBNET.id
 #   clients/NAME/public.key, preshared.key
@@ -23,6 +24,9 @@ DNS=${VPN_DNS-9.9.9.9, 149.112.112.112}
 ALLOWED_IPS=${VPN_ALLOWED_IPS:-0.0.0.0/0, ::/0}
 MTU=${VPN_MTU:-}
 CLIENT_TO_CLIENT=${VPN_CLIENT_TO_CLIENT:-false}
+HTTPS_PORT=${VPN_HTTPS_PORT:-}
+HTTPS_URL=${VPN_HTTPS_URL:-}
+HTTPS_PORT_INTERNAL=8443
 
 log() { echo "own-vpn: $*" >&2; }
 die() { log "error: $*"; exit 1; }
@@ -51,6 +55,12 @@ check_settings() {
 	echo "$SUBNET" | grep -Eq '^([0-9]{1,3}\.){3}0/24$' || die "VPN_SUBNET must look like 10.71.0.0/24"
 	case $PORT in '' | *[!0-9]*) die "VPN_PORT must be a number" ;; esac
 	NET4=${SUBNET%.0/24}
+	case $HTTPS_PORT in *[!0-9]*) die "VPN_HTTPS_PORT must be a number" ;; esac
+	case $HTTPS_URL in
+		'') [ -z "$HTTPS_PORT" ] || HTTPS_URL=https://$HOST:$HTTPS_PORT ;;
+		https://?*) HTTPS_URL=${HTTPS_URL%/} ;;
+		*) die "VPN_HTTPS_URL must start with https://" ;;
+	esac
 }
 
 check_name() {
@@ -73,6 +83,8 @@ init_data() {
 	[ -s "$DATA/server.key" ] || wg genkey >"$DATA/server.key"
 	[ -s "$DATA/ipv6-prefix" ] ||
 		od -An -N5 -tx1 /dev/urandom | awk '{ print "fd" $1 ":" $2 $3 ":" $4 $5 }' >"$DATA/ipv6-prefix"
+	[ -s "$DATA/https-token" ] ||
+		od -An -N16 -tx1 /dev/urandom | tr -d ' \n' >"$DATA/https-token"
 }
 
 server_config() {
@@ -100,6 +112,9 @@ client_config() {
 	dir=$CLIENTS/$1
 	id=$(cat "$dir/id")
 	echo "# own-vpn client '$1' on $HOST"
+	if [ -n "$HTTPS_URL" ] && [ -s "$DATA/https-token" ]; then
+		echo "# Fallback = $HTTPS_URL/$(cat "$DATA/https-token")"
+	fi
 	echo "[Interface]"
 	if [ -f "$dir/private.key" ]; then
 		echo "PrivateKey = $(cat "$dir/private.key")"
@@ -254,6 +269,15 @@ run() {
 		log "IPv6 is not available in this container, clients only get IPv4"
 	fi
 	flock -u 9
+
+	if [ -n "$HTTPS_URL" ]; then
+		# Restarts it if it ends. The container ends together with the main process.
+		while :; do
+			vpn-https ":$HTTPS_PORT_INTERNAL" "127.0.0.1:$PORT_INTERNAL" "$DATA/https-token" || true
+			sleep 1
+		done &
+		log "networks that block UDP can use $HTTPS_URL"
+	fi
 
 	log "running, clients connect to $HOST:$PORT (UDP)"
 	while :; do

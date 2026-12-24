@@ -24,24 +24,25 @@ const servers = ['frankfurt', 'sydney'].map((name) => `own-vpn-e2e-${name}`);
 function cleanUp(): void {
 	for (const line of nmcli('-t', '-f', 'UUID,NAME,TYPE', 'connection', 'show').split('\n')) {
 		const [uuid, name, type] = line.split(':');
-		if (/^(vpn|wireguard)$/.test(type!) && /^(Frankfurt|Sydney|San Francisco|University|Offline|Company|Old)/.test(name!)) nmcli('connection', 'delete', uuid!);
+		if (/^(vpn|wireguard|dummy)$/.test(type!) && /^(Frankfurt|Sydney|San Francisco|University|Offline|Company|Old|Kill switch \(Own VPN\))/.test(name!)) nmcli('connection', 'delete', uuid!);
 	}
 	try {
 		sh('docker', 'rm', '-fv', ...servers);
 	} catch {}
 }
 
-/** Starts a server and returns its address and a client configuration. */
-function startServer(name: string): { address: string; config: string } {
+/** Starts a server and returns its address, a client configuration and the address for HTTPS. */
+function startServer(name: string): { address: string; config: string; https: string } {
 	sh('docker', 'run', '-d', '--name', name, '--cap-add', 'NET_ADMIN',
 		'--sysctl', 'net.ipv4.ip_forward=1', '--sysctl', 'net.ipv6.conf.all.disable_ipv6=0',
 		'--sysctl', 'net.ipv6.conf.default.disable_ipv6=0', '--sysctl', 'net.ipv6.conf.all.forwarding=1',
-		'-e', 'VPN_HOST=placeholder', '-e', 'VPN_CLIENTS=laptop', image);
+		'-e', 'VPN_HOST=placeholder', '-e', 'VPN_CLIENTS=laptop', '-e', 'VPN_HTTPS_PORT=8443', image);
 	const address = sh('docker', 'inspect', '-f', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}', name);
 	for (let i = 0; ; i++) {
 		try {
-			const config = sh('docker', 'exec', name, 'vpn', 'show', 'laptop');
-			return { address, config: config.replace('Endpoint = placeholder', `Endpoint = ${address}`) };
+			const config = sh('docker', 'exec', name, 'vpn', 'show', 'laptop').replaceAll('placeholder', address);
+			const https = /^# Fallback = (.*)\n/m.exec(config)!;
+			return { address, config: config.replace(https[0], ''), https: https[1]! };
 		} catch (error) {
 			if (i > 20) throw error;
 			sh('sleep', '0.3');
@@ -296,8 +297,68 @@ async function main(): Promise<void> {
 		await eventually('a plugin can be removed', async () =>
 			(await row('Demo tunnel').count()) === 0 && (await page.locator('#networks').isHidden()) && (await page.locator('#filters').isHidden()) && !existsSync(path.join(temp, 'data/own-vpn/plugins/demo')));
 
+		// Kill switch
+		const killSwitch = async (mode: string) => {
+			await page.click('#settings');
+			await page.selectOption('#form-settings [name=mode]', mode);
+			await shot(`settings-${mode}`);
+			await page.click('#form-settings .buttons .primary');
+			await eventually(`kill switch: ${mode}`, () => page.locator('#settings-dialog').isHidden());
+		};
+		const isBlocked = () => {
+			try {
+				return !route('1.1.1.1');
+			} catch {
+				return true;
+			}
+		};
+		await killSwitch('connected');
+		await eventually('the VPN is still connected', async () => (await headline()) === 'Frankfurt' && route('1.1.1.1').startsWith('wg-') && activeVpns().join() === 'Frankfurt (Own VPN)');
+		nmcli('connection', 'down', 'Frankfurt (Own VPN)');
+		await eventually('the internet is blocked if the VPN ends', async () => (await headline()) === 'Blocked' && isBlocked());
+		await shot('blocked');
+		await page.click('#disconnect');
+		await eventually('until the user allows it', async () => (await headline()) === 'Not connected' && route('1.1.1.1') === normalRoute);
+		await killSwitch('off');
+
+		// HTTPS, two VPNs in a row and private networks
+		const edit = async (name: string, options: Record<string, string>) => {
+			await row(name).locator('.edit').click();
+			for (const [key, value] of Object.entries(options)) {
+				const field = page.locator(`#form-edit [name=${key}]`);
+				await (/^(role|via|https)$/.test(key) ? field.selectOption(value === 'Frankfurt' ? { label: value } : value) : field.fill(value));
+			}
+			await shot(`edit-${Object.keys(options)[0]}`);
+			await page.click('#form-edit .buttons .primary');
+			await eventually(`${name} is changed: ${Object.keys(options).join(', ')}`, () => page.locator('#edit-dialog').isHidden());
+		};
+		await edit('Frankfurt', { https: 'auto', httpsUrl: frankfurt.https });
+		sh('docker', 'exec', servers[0]!, 'iptables', '-I', 'INPUT', '!', '-i', 'lo', '-p', 'udp', '--dport', '51820', '-j', 'DROP');
+		const beforeHttps = received(servers[0]!);
+		await row('Frankfurt').locator('.connection').click();
+		await eventually('uses HTTPS if the server does not answer', async () =>
+			(await headline()) === 'Frankfurt' && (await page.locator('#extras').innerText()).includes('Over HTTPS') && received(servers[0]!) > beforeHttps, 30);
+
+		await edit('Sydney 2', { via: 'Frankfurt' });
+		await row('Sydney 2').locator('.connection').click();
+		await eventually('the second VPN only sees the first one', async () =>
+			(await headline()) === 'Sydney 2' && sh('docker', 'exec', servers[1]!, 'wg', 'show', 'wg0', 'endpoints').includes(`\t${frankfurt.address}:`), 30);
+		assert.deepEqual(activeVpns().sort(), ['Frankfurt (Own VPN)', 'Sydney 2 (Own VPN)']);
+		await shot('two-vpns');
+
+		await page.click('#disconnect');
+		await eventually('both disconnect', async () => (await headline()) === 'Not connected' && !activeVpns().length && route('1.1.1.1') === normalRoute);
+		await edit('Sydney 2', { role: 'network', networks: '10.99.0.0/24' });
+		await row('Frankfurt').locator('.connection').click();
+		await eventually('connects again', async () => (await headline()) === 'Frankfurt', 30);
+		await row('Sydney 2').locator('.connection').click();
+		await eventually('a private network runs next to the VPN', async () =>
+			(await row('Sydney 2').locator('.state').innerText()) === 'Connected' && (await headline()) === 'Frankfurt' && route('10.99.0.1') !== route('1.1.1.1') && route('1.1.1.1').startsWith('wg-'));
+		await row('Sydney 2').locator('.connection').click();
+		await eventually('and ends on its own', () => activeVpns().join() === 'Frankfurt (Own VPN)');
+
 		await app.evaluate(({ app }) => app.quit()).catch(() => {});
-		await eventually('the VPN stays connected after quitting', () => activeVpns().join() === 'Frankfurt');
+		await eventually('the VPN stays connected after quitting', () => activeVpns().join() === 'Frankfurt (Own VPN)');
 		console.log('all tests passed');
 	} catch (error) {
 		await shot('failure').catch(() => {});

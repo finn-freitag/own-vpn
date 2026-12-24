@@ -25,7 +25,7 @@ You need a Linux server with [Docker](https://docs.docker.com/engine/install/) a
    docker compose up -d
    ```
 
-3. Allow incoming **UDP port 51820** in the firewall of your hosting provider, if it has one.
+3. Allow incoming **UDP port 51820** in the firewall of your hosting provider, if it has one. Also allow **TCP port 443** if you want to [connect over HTTPS](#networks-that-block-vpns).
 
 4. Create a configuration for your computer:
 
@@ -64,6 +64,8 @@ Put these in the `.env` file, then run `docker compose up -d`. Settings marked w
 | --- | --- | --- |
 | `VPN_HOST` * | | Public IP address or domain of the server, required |
 | `VPN_PORT` * | `51820` | UDP port. `443` or `53` can help in networks that block other ports. |
+| `VPN_HTTPS_PORT` * | `443` | TCP port for [networks that block VPNs](#networks-that-block-vpns) |
+| `VPN_HTTPS_URL` * | | Address of your reverse proxy for it, like `https://example.com` |
 | `VPN_CLIENTS` | | Clients to create on startup, like `laptop,phone` |
 | `VPN_DNS` * | `9.9.9.9, 149.112.112.112` | DNS servers for the clients ([Quad9](https://quad9.net)) |
 | `VPN_ALLOWED_IPS` * | `0.0.0.0/0, ::/0` | What clients send through the VPN, everything by default |
@@ -72,6 +74,18 @@ Put these in the `.env` file, then run `docker compose up -d`. Settings marked w
 | `VPN_MTU` * | | Packet size, try `1280` if some websites do not load |
 
 Keys and clients are stored in the Docker volume `data`. To update, run `docker compose pull && docker compose up -d`.
+
+### Networks that block VPNs
+
+Some hotels, schools and companies only allow websites. For them, the server also accepts connections over HTTPS on TCP port 443. The [desktop app](#desktop-app) uses this by itself if the server does not answer directly, the official WireGuard apps cannot do it. It is slower than a direct connection.
+
+- If the direct way stops working while you are connected, for example in another network, the app changes to HTTPS after about 30 seconds. It also changes back if HTTPS stops working. The app has to run for that, the tray is enough.
+- The address is in the configuration, in the line `# Fallback = https://…`. It contains a secret, without it the server looks like an empty website.
+- **You installed the server before this existed:** download `compose.yml` again and run `docker compose pull && docker compose up -d`. Then copy the address from `vpn show laptop` into the app: edit the VPN and choose *Connect over HTTPS*.
+- **Port 443 is already in use:** Docker reports that when it starts. Set `VPN_HTTPS_PORT=8443` in the `.env` file, although some networks block this port too. If you have a website on this server, its web server can pass on the secret path instead: set `VPN_HTTPS_URL=https://example.com` as well, and forward this path with WebSockets to `https://127.0.0.1:8443`. The certificate there is self-signed, so your web server must not check it.
+- **Turn it off:** delete the two marked lines in `compose.yml`.
+- **NixOS:** its firewall drops these connections by default. Set `networking.firewall.checkReversePath = "loose"`.
+- It gets through networks that only allow HTTPS. It is not made to hide from a state that searches for VPNs.
 
 ### Good to know
 
@@ -100,6 +114,31 @@ The app runs on Linux with NetworkManager, which is the default on most desktops
 - **Switch:** click a VPN, in the window or in the tray menu. The app disconnects the current VPN first. If the new one fails, it goes back to the previous one.
 - **Only reach the intranet:** edit the university VPN and enable *Only use for the VPN's own network*, so that everything else keeps using your normal connection.
 
+### Home network
+
+A WireGuard VPN that only reaches some addresses, for example your home, runs next to your main VPN. The app recognizes such configurations and shows them under *Networks*.
+
+Routers such as the FRITZ!Box often create configurations for all traffic. Then edit the VPN, choose *Use as: Private network*, and enter its addresses, like `192.168.178.0/24`. If you also enter its domain, like `fritz.box`, your computer finds the devices by name. This needs systemd-resolved, which is the default on Ubuntu and Fedora. On other systems, use the addresses.
+
+### Two VPNs in a row
+
+Edit a WireGuard VPN and choose another one under *Connect through*. The first server then sees your address but not the websites, and the second one sees the websites but not your address. This only helps if different people run the two servers. If the first VPN fails, nothing is sent directly to the second server. The name of the second server is still looked up in your normal network before connecting, unless its configuration contains an IP address.
+
+### Kill switch
+
+By default, your computer uses the normal internet connection if a VPN fails, and for a moment while switching. *Settings* → *Kill switch* changes that:
+
+| | |
+| --- | --- |
+| **While a VPN is on** | Nothing gets out without the VPN, from connecting until you press *Disconnect*. If the VPN fails, the app shows *Blocked*. |
+| **Always** | There is no internet without a VPN. This also applies after a restart as soon as you have logged in, and after logging out again. |
+
+- It works with WireGuard VPNs. *While a VPN is on* has no effect on other VPNs and on plugins such as Tor, *Always* does not allow them.
+- *Allow the local network* keeps printers and other devices reachable. Turn it off in networks that you do not trust, because a malicious network can use it to lead traffic around the VPN.
+- Private networks and Tailscale still work next to it. The connection to your VPN server itself is always allowed.
+- Login pages of public Wi-Fi do not open while it blocks. Disconnect or turn it off for a moment.
+- If you uninstall the app while it blocks, delete the connection *Kill switch (Own VPN)* in the network settings of your system.
+
 ### Plugins
 
 Plugins add other kinds of connections. Download one from the [latest release](https://github.com/finn-freitag/own-vpn/releases/latest), choose *Plugins* → *Install from file…* and select it. A plugin is a program that can read your files, so only install plugins from people you trust.
@@ -114,7 +153,7 @@ To write your own, see [plugins/README.md](plugins/README.md).
 
 The app has no background service and no account. NetworkManager stores and runs the connections, so they also appear in your system settings, stay connected when you close the app, and still work if you uninstall it.
 
-While switching, your computer uses its normal internet connection for a moment. The app is not a kill switch.
+A WireGuard VPN with one of the features above runs as a temporary copy, which your system settings show with *(Own VPN)* behind its name. It disappears when you disconnect. If you start the original there, it connects without these features.
 
 ## Development
 
@@ -128,6 +167,7 @@ npm run check && npm test
 
 node --test plugins/test/*.test.mjs   # in the main folder
 (cd plugins && go test ./...)
+(cd server/https && go test .)
 plugins/pack.sh                       # packs the plugins into plugins/release/, needs Go and Nix
 ```
 

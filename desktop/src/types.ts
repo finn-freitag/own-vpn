@@ -34,8 +34,34 @@ export interface Connection {
 	plugin?: string;
 	/** Only for tunnels: networks may not run next to it, for example because they would reveal who the user is. */
 	exclusive?: boolean;
+	/** How a WireGuard VPN is used. The user can change all of it. */
+	options?: WireGuardOptions;
+	/** WireGuard currently runs over HTTPS */
+	https?: boolean;
 	/** Other plugins are told about it while this is connected */
 	dns?: Dns;
+}
+
+export interface WireGuardOptions {
+	/** "network" runs next to a tunnel and only reaches the addresses in "networks", for example at home. */
+	role: 'tunnel' | 'network';
+	/** Like 192.168.178.0/24 */
+	networks: string[];
+	/** Domains that the DNS servers of this network know */
+	domains: string[];
+	/** Id of the VPN that carries the packets of this one, empty if there is none */
+	via: string;
+	/** "auto": only if the server cannot be reached directly */
+	https: 'never' | 'auto' | 'always';
+	/** Address of the server for HTTPS, including its secret path */
+	httpsUrl: string;
+}
+
+export interface KillSwitch {
+	/** "connected": from connecting until the user disconnects. "always": no internet without a VPN. */
+	mode: 'off' | 'connected' | 'always';
+	/** Devices in the local network can still be reached */
+	lan: boolean;
 }
 
 export interface PluginInfo {
@@ -58,6 +84,8 @@ export type Field = { name: string; label: string; hint?: string } & (
 export interface Snapshot {
 	connections: Connection[];
 	plugins: PluginInfo[];
+	/** "active": it blocks everything that does not use a VPN right now. */
+	killSwitch: KillSwitch & { active: boolean };
 	/** Set if NetworkManager cannot be reached */
 	problem?: string;
 }
@@ -80,6 +108,7 @@ export interface Changes {
 	split?: boolean;
 	server?: string;
 	protocol?: string;
+	options?: WireGuardOptions;
 }
 
 /** Everything the window can ask the main process to do. */
@@ -95,6 +124,7 @@ export interface Api {
 	addOpenConnect(vpn: OpenConnect): Promise<void>;
 	change(id: string, changes: Changes): Promise<void>;
 	remove(id: string): Promise<void>;
+	setKillSwitch(killSwitch: KillSwitch): Promise<void>;
 	/** Returns the id of the new plugin, or null if the user cancelled */
 	installPlugin(): Promise<string | null>;
 	removePlugin(id: string): Promise<void>;

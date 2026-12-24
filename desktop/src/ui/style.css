@@ -53,9 +53,9 @@ header {
 }
 header > div { min-width: 0; }
 h1 { font-size: 21px; line-height: 1.25; font-weight: 650; overflow-wrap: anywhere; }
-#detail { color: var(--muted); font-variant-numeric: tabular-nums; }
+#detail, #extras { color: var(--muted); font-variant-numeric: tabular-nums; }
 header.on { background: var(--on); border-color: var(--on); color: var(--on-text); }
-header.on #detail { color: inherit; }
+header.on #detail, header.on #extras { color: inherit; }
 header.on button { background: transparent; border-color: currentColor; }
 header.on button:focus-visible { outline-color: currentColor; }
 header.silent { background: var(--surface); border-color: var(--line); color: var(--warn); }
@@ -125,7 +125,7 @@ output:empty { display: none; }
 .row .field { flex: 1; }
 .row .short { flex: 0 0 76px; }
 .short input { font-family: ui-monospace, monospace; }
-#login-fields { display: grid; gap: 14px; }
+#login-fields, #wireguard-fields, #network-fields { display: grid; gap: 14px; }
 .check { display: flex; gap: 10px; align-items: baseline; }
 .form-error { color: var(--bad); font-size: 14px; user-select: text; }
 .buttons { display: flex; justify-content: flex-end; gap: 8px; }

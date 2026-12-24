@@ -10,9 +10,19 @@ export interface Source {
 	connect(id: string): Promise<void>;
 	/** Resolves when disconnected. Also cancels a connect that is still running. */
 	disconnect(id: string): Promise<void>;
+	/** Called before the current tunnel ends, for things that need a working network. Never fails. */
+	prepare?(id: string): Promise<void>;
 	/** Emitted whenever something about the connections may have changed */
 	on(event: 'change', listener: () => void): unknown;
 	off(event: 'change', listener: () => void): unknown;
+}
+
+/** The kill switch */
+export interface Guard {
+	/** Blocks or opens the normal network, depending on the tunnel that is about to start. Without one, the user disconnected. */
+	expect(tunnel?: Listed): Promise<void>;
+	/** Whether the normal network is blocked */
+	active(): Promise<boolean>;
 }
 
 interface Entry {
@@ -35,10 +45,12 @@ export class Switcher {
 	private starting = new Set<Entry>();
 	/** Connections being stopped, their source may still report them as connected. */
 	private stopping = new Map<string, Promise<void>>();
+	private guard?: Guard;
 
 	/** Calls the listener whenever something about the connections may have changed. */
-	constructor(sources: Source[], changed = () => {}) {
+	constructor(sources: Source[], changed = () => {}, guard?: Guard) {
 		this.changed = changed;
+		this.guard = guard;
 		sources.forEach((source) => this.add(source));
 	}
 
@@ -107,8 +119,9 @@ export class Switcher {
 	/**
 	 * Connects, after disconnecting everything that can not run next to it: the current tunnel if this is one,
 	 * and all networks if it is exclusive. If connecting fails, they are restored.
+	 * "again" also restarts a connection that is on, so that changed settings apply.
 	 */
-	async connect(id: string): Promise<void> {
+	async connect(id: string, again = false): Promise<void> {
 		const operation = ++this.operations; // before the first await, so that the last click wins
 		const target = await this.find(id);
 		const slot = slotOf(target.connection);
@@ -123,7 +136,14 @@ export class Switcher {
 		}
 		const networks = target.connection.exclusive ? await this.activeNetworks() : [];
 		if (outdated()) return;
-		if (previous.length === 1 && previous[0]!.connection.id === id && previous[0]!.connection.state === 'on') return;
+		if (previous.length === 1 && previous[0]!.connection.id === id && previous[0]!.connection.state === 'on' && !again) return;
+		await target.source.prepare?.(id);
+		if (outdated()) return;
+		const guard = target.connection.role === 'tunnel' ? this.guard : undefined;
+		const blocked = await guard?.active();
+		if (outdated()) return;
+		await guard?.expect(target.connection);
+		if (outdated()) return;
 		networks.forEach((e) => this.register(slotOf(e.connection), operation));
 		await this.stop([...previous, ...networks]);
 		if (outdated()) return;
@@ -132,10 +152,14 @@ export class Switcher {
 		} catch (error) {
 			if (outdated()) return;
 			let restored = '';
-			for (const { connection } of previous) {
-				if (connection.id === id || connection.state !== 'on') continue;
+			const before = previous.filter((e) => e.connection.id !== id && e.connection.state === 'on');
+			// Someone who was protected stays protected, until they disconnect themselves.
+			if (!before.length && !previous.length && !blocked) await guard?.expect();
+			for (const { connection } of before) {
 				try {
 					const old = await this.find(connection.id);
+					if (outdated()) return;
+					await guard?.expect(old.connection);
 					if (outdated()) return;
 					await this.start(old);
 					restored = ` You are connected to ${old.connection.name} again.`;
@@ -164,6 +188,7 @@ export class Switcher {
 		const active = await this.active(slot);
 		if (this.latest.get(slot)! > operation) return;
 		await this.stop(active);
+		if (slot === TUNNELS && this.latest.get(slot)! <= operation) await this.guard?.expect();
 	}
 
 	private register(slot: string, operation: number): void {

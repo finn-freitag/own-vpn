@@ -198,3 +198,65 @@ test('an exclusive tunnel does not allow networks next to it', async () => {
 	await waiting;
 	assert.deepEqual([tunnel.active(), networks.active()], [['t'], []], 'also stops networks that are still connecting');
 });
+
+/** A kill switch that writes down what it does, next to what the connections do */
+function guarded(source: Fake) {
+	let blocked = false;
+	const guard = {
+		async expect(tunnel?: Listed) {
+			await tick();
+			blocked = !!tunnel && tunnel.name !== 'OTHER';
+			source.log.push(blocked ? 'block' : 'open');
+		},
+		active: async () => blocked,
+		end: () => (blocked = false),
+	};
+	return { guard, switcher: new Switcher([source], () => {}, guard) };
+}
+
+test('the kill switch blocks before the current tunnel ends, until the user disconnects', async () => {
+	const source = new Fake(['a', 'b']);
+	const { switcher } = guarded(source);
+	await switcher.connect('a');
+	await switcher.connect('b');
+	await switcher.disconnect();
+	assert.deepEqual(source.log, ['block', '+a', 'block', '-a', '+b', '-b', 'open']);
+});
+
+test('the kill switch opens again if the first connection fails, but not for someone who was protected', async () => {
+	const source = new Fake(['a', 'b']);
+	source.failing.add('b');
+	const { switcher, guard } = guarded(source);
+	await assert.rejects(switcher.connect('b'), /Wrong password/);
+	assert.equal(await guard.active(), false);
+
+	await switcher.connect('a');
+	await assert.rejects(switcher.connect('b'), /connected to A again/);
+	assert.equal(await guard.active(), true);
+
+	source.states.set('a', 'off'); // it failed
+	await assert.rejects(switcher.connect('b'), /Wrong password/);
+	assert.equal(await guard.active(), true, 'still blocked');
+	await switcher.disconnect();
+	assert.equal(await guard.active(), false);
+});
+
+test('the kill switch opens for tunnels that it does not support, and ignores networks', async () => {
+	const source = new Fake(['a', 'other', 'network']);
+	source.roles.set('network', 'network');
+	const { switcher } = guarded(source);
+	await switcher.connect('network');
+	await switcher.connect('other');
+	await switcher.connect('a');
+	await switcher.disconnect('network');
+	assert.deepEqual(source.log, ['+network', 'open', '+other', 'block', '-other', '+a', '-network']);
+});
+
+test('a connection can start again, so that changed settings apply', async () => {
+	const source = new Fake(['a']);
+	const switcher = new Switcher([source]);
+	await switcher.connect('a');
+	await switcher.connect('a');
+	await switcher.connect('a', true);
+	assert.deepEqual(source.log, ['+a', '-a', '+a']);
+});

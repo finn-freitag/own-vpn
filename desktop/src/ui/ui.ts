@@ -1,4 +1,4 @@
-import type { Api, Connection, Field, PickedFile, PluginInfo, Snapshot } from '../types.ts';
+import type { Api, Connection, Field, KillSwitch, PickedFile, PluginInfo, Snapshot, WireGuardOptions } from '../types.ts';
 
 declare global {
 	interface Window {
@@ -20,7 +20,7 @@ const PROTOCOLS: Record<string, string> = {
 	array: 'Array Networks',
 };
 
-let snapshot: Snapshot = { connections: [], plugins: [] };
+let snapshot: Snapshot = { connections: [], plugins: [], killSwitch: { mode: 'off', lan: true, active: false } };
 
 // ---- Main view ----
 
@@ -37,7 +37,7 @@ function bytes(n: number): string {
 const STATE_TEXT = { off: '', connecting: 'Connecting…', on: 'Connected', disconnecting: 'Disconnecting…' };
 
 function render(): void {
-	const { connections, problem } = snapshot;
+	const { connections, problem, killSwitch } = snapshot;
 	const tunnels = connections.filter((c) => c.role === 'tunnel');
 	const networks = connections.filter((c) => c.role === 'network');
 	const active = tunnels.filter((c) => c.state !== 'off');
@@ -46,6 +46,8 @@ function render(): void {
 
 	let headline = 'Not connected';
 	let detail = tunnels.length ? 'Choose a VPN to connect.' : '';
+	const blocked = killSwitch.active && !current;
+	const extras: string[] = [];
 	if (problem) {
 		headline = 'Not available';
 		detail = problem;
@@ -54,18 +56,30 @@ function render(): void {
 		detail = 'Connected';
 		if (current.silent) detail = 'The server does not answer. Check that it is running and reachable.';
 		else if (current.traffic) detail += ` · ↓ ${bytes(current.traffic.received)} · ↑ ${bytes(current.traffic.sent)}`;
+		const first = current.options?.role === 'tunnel' && find(current.options.via);
+		if (first) extras.push(`Through ${first.name}`);
+		if (current.https) extras.push('Over HTTPS');
+		if (killSwitch.active) extras.push('Kill switch on');
+		else if (killSwitch.mode !== 'off') extras.push('Without kill switch');
 	} else if (current) {
 		headline = current.name;
 		detail = STATE_TEXT[current.state];
+	} else if (blocked) {
+		headline = 'Blocked';
+		detail = killSwitch.mode === 'always'
+			? 'The kill switch blocks the internet without a VPN.'
+			: 'The VPN ended, so the kill switch blocks the internet. Connect again, or unblock it.';
 	} else if (joined.length) {
 		headline = joined.map((c) => c.name).join(', ');
 		detail = 'Connected. Everything else uses your normal connection.';
 	}
 	setText($('headline'), headline);
 	setText($('detail'), detail);
-	$('status').className = current?.state === 'on' ? (current.silent ? 'silent' : 'on') : '';
-	$('disconnect').hidden = !current;
-	$('disconnect').textContent = current?.state === 'connecting' ? 'Cancel' : 'Disconnect';
+	setText($('extras'), extras.join(' · '));
+	$('extras').hidden = !extras.length;
+	$('status').className = current?.state === 'on' ? (current.silent ? 'silent' : 'on') : blocked ? 'silent' : '';
+	$('disconnect').hidden = !current && !(blocked && killSwitch.mode !== 'always');
+	$('disconnect').textContent = blocked ? 'Unblock' : current?.state === 'connecting' ? 'Cancel' : 'Disconnect';
 	$('empty').hidden = tunnels.length > 0 || !!problem;
 	$<HTMLButtonElement>('add').disabled = !!problem;
 	renderList($('list'), tunnels);
@@ -230,6 +244,16 @@ onSubmit('form-login', async (form) => {
 
 let edited = '';
 
+/** Shows only the fields that matter for the current choice. */
+function showOptions(): void {
+	const form = $<HTMLFormElement>('form-edit');
+	const network = field(form, 'role').value === 'network';
+	$('network-fields').hidden = !network;
+	$('via-field').hidden = network || field<HTMLSelectElement>(form, 'via').options.length < 2;
+	$('https-field').hidden = field(form, 'https').value === 'never';
+}
+for (const name of ['role', 'https']) field($<HTMLFormElement>('form-edit'), name).addEventListener('change', showOptions);
+
 function openEdit(id: string): void {
 	const connection = find(id);
 	if (!connection) return;
@@ -241,9 +265,23 @@ function openEdit(id: string): void {
 	field(form, 'split').checked = !!connection.split;
 	field(form, 'server').value = connection.server;
 	field(form, 'protocol').value = connection.protocol ?? '';
+	const { options } = connection;
+	$('wireguard-fields').hidden = !options;
+	if (options) {
+		const via = field<HTMLSelectElement>(form, 'via');
+		const others = snapshot.connections.filter((c) => c.options?.role === 'tunnel' && c.id !== id);
+		via.replaceChildren(new Option('Nothing, directly', ''), ...others.map((c) => new Option(c.name, c.id)));
+		via.value = others.some((c) => c.id === options.via) ? options.via : '';
+		field(form, 'role').value = options.role;
+		field(form, 'networks').value = options.networks.join(', ');
+		field(form, 'domains').value = options.domains.join(', ');
+		field(form, 'https').value = options.https;
+		field(form, 'httpsUrl').value = options.httpsUrl;
+		showOptions();
+	}
 	$('login-fields').hidden = connection.kind !== 'openconnect';
 	$('split-field').hidden = connection.split === null;
-	$('reconnect-hint').hidden = connection.state === 'off' || connection.split === null;
+	$('reconnect-hint').hidden = connection.state === 'off' || (connection.split === null && !options);
 	$('remove').textContent = 'Remove';
 	editDialog.showModal();
 }
@@ -258,6 +296,16 @@ onSubmit('form-edit', async (form) => {
 		...(connection.kind === 'openconnect' && {
 			server: field(form, 'server').value,
 			protocol: field(form, 'protocol').value,
+		}),
+		...(connection.options && {
+			options: {
+				role: field(form, 'role').value as WireGuardOptions['role'],
+				networks: [field(form, 'networks').value],
+				domains: [field(form, 'domains').value],
+				via: field(form, 'via').value,
+				https: field(form, 'https').value as WireGuardOptions['https'],
+				httpsUrl: field(form, 'httpsUrl').value,
+			},
 		}),
 	});
 });
@@ -275,6 +323,33 @@ $('remove').addEventListener('click', async () => {
 		formError($<HTMLFormElement>('form-edit'), (error as Error).message);
 	}
 });
+
+// ---- Settings ----
+
+const MODES: Record<KillSwitch['mode'], string> = {
+	off: 'If the VPN fails, and for a moment while switching, your computer uses the normal internet connection.',
+	connected: 'If the VPN fails, and while switching, nothing gets out until it works again or you disconnect.',
+	always: 'There is no internet without a VPN, also after a restart as soon as you have logged in. Login pages of public Wi-Fi do not open either.',
+};
+const settingsForm = $<HTMLFormElement>('form-settings');
+
+function showMode(): void {
+	const mode = field(settingsForm, 'mode').value as KillSwitch['mode'];
+	setText($('mode-hint'), MODES[mode]);
+	$('lan-field').hidden = $('kill-switch-hint').hidden = mode === 'off';
+}
+field(settingsForm, 'mode').addEventListener('change', showMode);
+
+$('settings').addEventListener('click', () => {
+	formError(settingsForm, '');
+	field(settingsForm, 'mode').value = snapshot.killSwitch.mode;
+	field(settingsForm, 'lan').checked = snapshot.killSwitch.lan;
+	showMode();
+	$<HTMLDialogElement>('settings-dialog').showModal();
+});
+
+onSubmit('form-settings', (form) =>
+	vpn.setKillSwitch({ mode: field(form, 'mode').value as KillSwitch['mode'], lan: field(form, 'lan').checked }));
 
 // ---- Plugins ----
 

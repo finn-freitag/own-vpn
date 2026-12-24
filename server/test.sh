@@ -38,7 +38,7 @@ start_server() {
 		--cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --security-opt no-new-privileges \
 		--sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.disable_ipv6=0 \
 		--sysctl net.ipv6.conf.default.disable_ipv6=0 --sysctl net.ipv6.conf.all.forwarding=1 \
-		-v $P-data:/data -e VPN_HOST=$P-server -e VPN_CLIENTS=first "$@" "$IMAGE" >/dev/null
+		-v $P-data:/data -e VPN_HOST=$P-server -e VPN_CLIENTS=first -e VPN_HTTPS_PORT=8443 "$@" "$IMAGE" >/dev/null
 	docker network connect $P-inside $P-server
 	docker start $P-server >/dev/null
 	wait_for_server
@@ -102,6 +102,25 @@ docker exec $P-server ip route add 169.254.170.2/32 via "$TARGET"
 docker exec $P-client ping -c1 -W1 169.254.170.2 >/dev/null 2>&1 || true
 expect "cloud metadata addresses are blocked" sh -c \
 	"docker exec $P-server iptables -nvxL OWNVPN | awk '/169.254.0.0/ && \$1 > 0 { found = 1 } END { exit !found }'"
+
+url=$(vpn show first | sed -n 's/^# Fallback = //p')
+expect "the configuration contains the address for HTTPS" sh -c "echo '$url' | grep -Eq '^https://$P-server:8443/[0-9a-f]{32}$'"
+# Prints the status code. $1 path, further arguments are headers
+https() {
+	p=$1; shift
+	{
+		printf 'GET /%s HTTP/1.1\r\nHost: x\r\n' "$p"
+		for h; do printf '%s\r\n' "$h"; done
+		printf '\r\n'
+		sleep 2
+	} | docker exec -i $P-client timeout 4 openssl s_client -quiet -connect $P-server:8443 2>/dev/null | sed -n '1s/.* \([0-9][0-9][0-9]\) .*/\1/p'
+}
+websocket() { https "$1" 'Connection: Upgrade' 'Upgrade: websocket' 'Sec-WebSocket-Version: 13' 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=='; }
+docker exec -u 0 $P-client apk add -q --no-cache openssl >/dev/null
+[ "$(websocket "${url##*/}")" = 101 ] || fail "accepts connections over HTTPS"
+ok "accepts connections over HTTPS"
+[ "$(websocket wrong)$(https "${url##*/}")$(https '')" = 404404404 ] || fail "looks like an empty website to others"
+ok "looks like an empty website to others"
 
 refuse "duplicate names are rejected" vpn add second
 refuse "path-like names are rejected" vpn add ../evil
