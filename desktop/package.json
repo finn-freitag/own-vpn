@@ -1,7 +1,7 @@
 {
   "name": "own-vpn",
   "productName": "Own VPN",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Switch between your VPN connections",
   "homepage": "https://github.com/finn-freitag/own-vpn",
   "author": "Finn Freitag <126865059+finn-freitag@users.noreply.github.com>",
