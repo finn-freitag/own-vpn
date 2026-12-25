@@ -7,8 +7,8 @@ toolchain go1.27.5
 require (
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/miekg/dns v1.1.74
-	golang.org/x/net v0.63.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/net v0.65.0
+	golang.org/x/sys v0.51.0
 	gvisor.dev/gvisor v0.0.0-20261224034646-b1507870c4d3
 )
 
