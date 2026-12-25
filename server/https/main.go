@@ -5,6 +5,8 @@
 // To the network, a client looks like a browser that opens a WebSocket on a web server. Every binary message
 // is one WireGuard packet. Only clients that know the token get through, everyone else sees an empty web server.
 // The certificate is self-signed, because WireGuard already encrypts the packets and checks both sides.
+//
+// This is the only part of the server that strangers can talk to in detail, so it gives up all rights after the start.
 package main
 
 import (
@@ -28,7 +30,9 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -48,7 +52,8 @@ func main() {
 	if len(os.Args) != 4 {
 		log.Fatal("usage: vpn-https LISTEN TARGET TOKEN_FILE")
 	}
-	token, err := os.ReadFile(os.Args[3])
+	// It stays open, because it can change, and later there is no right to open it any more.
+	file, err := os.Open(os.Args[3])
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -58,7 +63,7 @@ func main() {
 	}
 	server := &http.Server{
 		Addr:              os.Args[1],
-		Handler:           handler(strings.TrimSpace(string(token)), os.Args[2]),
+		Handler:           handler(func() string { return readToken(file) }, os.Args[2]),
 		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{certificate}},
 		TLSNextProto:      map[string]func(*http.Server, *tls.Conn, http.Handler){}, // WebSockets need HTTP/1.1
 		ReadHeaderTimeout: 10 * time.Second,
@@ -66,7 +71,43 @@ func main() {
 		MaxHeaderBytes:    16 << 10,
 		ErrorLog:          log.New(io.Discard, "", 0), // scanners cause an endless stream of errors
 	}
+	if err := dropRights(); err != nil {
+		log.Fatal(err)
+	}
 	log.Fatal(server.ListenAndServeTLS("", ""))
+}
+
+func readToken(file io.ReaderAt) string {
+	data := make([]byte, 256)
+	n, _ := file.ReadAt(data, 0) // it is shorter, so this always ends with io.EOF
+	return strings.TrimSpace(string(data[:n]))
+}
+
+const nobody = 65534
+
+// dropRights continues as a user who owns nothing, so that a flaw in here does not reveal the keys of the server.
+func dropRights() error {
+	if os.Getuid() != 0 {
+		return nil
+	}
+	err := errors.Join(syscall.Setgroups(nil), syscall.Setgid(nobody), syscall.Setuid(nobody))
+	if err == nil {
+		return nil // the capabilities of root are gone, too
+	}
+	if !errors.Is(err, syscall.EPERM) {
+		return err
+	}
+	log.Print("cannot change to an unprivileged user. Download the current compose.yml to allow that.")
+	header := struct {
+		version uint32
+		pid     int32
+	}{version: 0x20080522} // _LINUX_CAPABILITY_VERSION_3
+	var none [6]uint32
+	_, _, code := syscall.AllThreadsSyscall(syscall.SYS_CAPSET, uintptr(unsafe.Pointer(&header)), uintptr(unsafe.Pointer(&none)), 0)
+	if code != 0 {
+		return fmt.Errorf("cannot give up capabilities: %w", code)
+	}
+	return nil
 }
 
 func selfSigned() (tls.Certificate, error) {
@@ -83,8 +124,9 @@ func selfSigned() (tls.Certificate, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, err
 }
 
-func handler(token, target string) http.Handler {
+func handler(currentToken func() string, target string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := currentToken()
 		key := r.Header.Get("Sec-WebSocket-Key")
 		if token == "" || subtle.ConstantTimeCompare([]byte(r.URL.Path), []byte("/"+token)) != 1 ||
 			!strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || key == "" {
@@ -131,6 +173,9 @@ func handler(token, target string) http.Handler {
 			case opBinary:
 				udp.Write(data)
 			case opPing:
+				if currentToken() != token {
+					return // the secret was renewed
+				}
 				if client.write(opPong, data) != nil {
 					return
 				}

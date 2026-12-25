@@ -34,6 +34,12 @@ const switcher = new Switcher([nm], () => {
 	void refresh();
 	if (ready) void auto.check();
 }, guard);
+function notify(body: string): void {
+	const notification = new Notification({ title: 'Own VPN', body });
+	notification.on('click', showWindow);
+	notification.show();
+}
+nm.on('unprotected', (name) => notify(`${name} is connected, but a malicious network could lead traffic around it, because the app cannot read its key. Remove the VPN and add its configuration again to change that.`));
 const auto = new AutoConnect({
 	networks: () => nm.networks(),
 	portal: () => nm.portal(),
@@ -42,11 +48,7 @@ const auto = new AutoConnect({
 	disconnect: () => switcher.disconnect(),
 	options: () => ({ ...settings.auto, keep: settings.killSwitch.mode === 'always' }),
 	endedByUser: () => nm.endedByUser,
-	notify: (body) => {
-		const notification = new Notification({ title: 'Own VPN', body });
-		notification.on('click', showWindow);
-		notification.show();
-	},
+	notify,
 }, () => void refresh());
 const autostart = new Autostart(process.env.XDG_CONFIG_HOME || path.join(app.getPath('home'), '.config'), startCommand());
 const plugins = new Plugins(path.join(process.env.XDG_DATA_HOME || path.join(app.getPath('home'), '.local/share'), 'own-vpn'));

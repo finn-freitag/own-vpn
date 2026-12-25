@@ -12,10 +12,10 @@ let program = '';
 export const setHttpsProgram = (file: string) => (program = file);
 
 /**
- * Starts https.ts for a connection and returns the local port for WireGuard. The user's systemd runs it, so that it
+ * Starts https.ts for a connection and returns its local port. It only accepts packets from the port "source". The user's systemd runs it, so that it
  * survives the app and starts again if it crashes.
  */
-export async function startHttps(id: string, url: string, address: string, device: string): Promise<number> {
+export async function startHttps(id: string, url: string, address: string, device: string, source: number): Promise<number> {
 	await stopHttps(id);
 	const port = await freePort();
 	// An AppImage and its content are only available while the app runs. The copy and the AppImage itself stay.
@@ -29,7 +29,7 @@ export async function startHttps(id: string, url: string, address: string, devic
 			'--property=Restart=on-failure', '--property=RestartSec=1',
 			'--setenv=ELECTRON_RUN_AS_NODE=1',
 			'--setenv=OWN_VPN_URL', // without a value here, because every user of the computer can see arguments
-			process.env.APPIMAGE ?? process.execPath, script, address, String(port), device,
+			process.env.APPIMAGE ?? process.execPath, script, address, String(port), device, String(source),
 		], { env: { ...process.env, OWN_VPN_URL: url } });
 	} catch (error) {
 		throw new Error(`HTTPS could not be started. ${(error as { stderr?: string }).stderr?.trim() || (error as Error).message}`);
@@ -46,11 +46,12 @@ export async function stopHttps(id: string): Promise<void> {
 	await run('systemctl', ['--user', 'stop', unitOf(id)]).catch(() => {}); // usually it is not running
 }
 
-function freePort(): Promise<number> {
+/** A free UDP port, by default one that only this computer can reach */
+export function freePort(address = '127.0.0.1'): Promise<number> {
 	return new Promise((resolve, reject) => {
 		const socket = createSocket('udp4');
 		socket.once('error', reject);
-		socket.bind(0, '127.0.0.1', () => {
+		socket.bind(0, address, () => {
 			const { port } = socket.address();
 			socket.close(() => resolve(port));
 		});

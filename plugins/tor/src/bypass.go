@@ -149,9 +149,31 @@ func acceptSocks(c io.ReadWriter, user, password string) (target string, err err
 	return netip.AddrPortFrom(ip, port).String(), err
 }
 
+// isDefault checks the default route, and where packets to the internet really go: other routes or rules may
+// have priority.
 func isDefault(device string) bool {
 	best, err := defaultDevice(false, "")
-	return err == nil && best == device
+	return err == nil && best == device && leadsInto(device, "1.1.1.1") && leadsInto(device, "200.1.1.1")
+}
+
+// leadsInto compares the address that the kernel would send from. Connecting a UDP socket sends nothing.
+func leadsInto(device, target string) bool {
+	c, err := net.Dial("udp", net.JoinHostPort(target, "9"))
+	if err != nil {
+		return false
+	}
+	defer c.Close()
+	card, err := net.InterfaceByName(device)
+	if err != nil {
+		return false
+	}
+	addresses, _ := card.Addrs()
+	for _, a := range addresses {
+		if own, ok := a.(*net.IPNet); ok && own.IP.Equal(c.LocalAddr().(*net.UDPAddr).IP) {
+			return true
+		}
+	}
+	return false
 }
 
 // defaultDevice returns the device of the best default route, without looking at the ignored one.

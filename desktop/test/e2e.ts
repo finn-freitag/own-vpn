@@ -114,6 +114,9 @@ async function main(): Promise<void> {
 	const normalRoute = route('1.1.1.1');
 	const dummy = nmcli('-t', '-f', 'NAME,TYPE', 'connection', 'show', '--active').split('\n').find((l) => l.endsWith(':dummy'))!.replace(/:dummy$/, '');
 
+	// Like a malicious router: a route that is more specific than the one of the VPN
+	sh('ip', 'route', 'replace', '1.0.0.0/8', 'dev', normalRoute);
+
 	const app = await _electron.launch({
 		executablePath: process.env.ELECTRON ?? path.resolve('node_modules/electron/dist/electron'),
 		args: ['.', '--no-sandbox', `--user-data-dir=${temp}/profile`],
@@ -177,7 +180,7 @@ async function main(): Promise<void> {
 
 		await row('Sydney').locator('.connection').click();
 		await eventually('switches to Sydney', async () => (await headline()) === 'Sydney');
-		assert.deepEqual(activeVpns(), ['Sydney']);
+		assert.deepEqual(activeVpns(), ['Sydney (Own VPN)']);
 		await eventually('the other server receives data', () => received(servers[1]!) > 0);
 		await shot('connected');
 
@@ -215,19 +218,35 @@ async function main(): Promise<void> {
 			(await page.locator('#detail').innerText()).includes('does not answer'), 25);
 
 		// Changes made outside of the app
-		nmcli('connection', 'down', 'Offline');
+		nmcli('connection', 'down', 'Offline (Own VPN)');
 		await eventually('notices when something else disconnects', async () => (await headline()) === 'Not connected');
 		nmcli('connection', 'up', 'Frankfurt');
 		await eventually('notices when something else connects', async () => (await headline()) === 'Frankfurt');
+
+		// The desktop keeps the key, and nobody can ask for it here. So this fails, but only after NetworkManager has tried.
+		const company = path.join(temp, 'Company.conf');
+		writeFileSync(company, sydney.config);
+		nmcli('connection', 'import', 'type', 'wireguard', 'file', company);
+		nmcli('connection', 'modify', 'Company', 'connection.autoconnect', 'no', 'wireguard.private-key', '', 'wireguard.private-key-flags', '1');
+		if (activeVpns().includes('Company')) nmcli('connection', 'down', 'Company');
+		await new Promise((resolve) => setTimeout(resolve, 1000)); // importing has started it for a moment
+		await eventually('a VPN of the system appears', async () => (await row('Company').locator('.state').innerText()) === '');
+		await row('Company').locator('.connection').click();
+		await eventually('NetworkManager tries a VPN whose key the app cannot read', async () => {
+			const error = await page.locator('#error').innerText();
+			return error.includes('connected to Frankfurt again') && !error.includes('cannot be read') && (await headline()) === 'Frankfurt';
+		}, 60);
+		nmcli('connection', 'delete', 'Company');
+		await eventually('and it disappears', async () => (await row('Company').count()) === 0);
 
 		// Fast clicks: the last one wins
 		await row('Sydney 2').locator('.connection').click();
 		await row('University').locator('.connection').click();
 		await row('Offline').locator('.connection').click();
 		await eventually('the last of several fast clicks wins', async () =>
-			(await headline()) === 'Offline' && activeVpns().join() === 'Offline');
+			(await headline()) === 'Offline' && activeVpns().join() === 'Offline (Own VPN)');
 		await new Promise((resolve) => setTimeout(resolve, 1500));
-		assert.deepEqual(activeVpns(), ['Offline']);
+		assert.deepEqual(activeVpns(), ['Offline (Own VPN)']);
 		assert.ok(await page.locator('#error').isHidden());
 		await row('Frankfurt').locator('.connection').click();
 		await eventually('and back', async () => (await headline()) === 'Frankfurt');
@@ -272,10 +291,10 @@ async function main(): Promise<void> {
 
 		await row('Demo network').locator('.connection').click();
 		await eventually('a network runs next to the VPN', async () =>
-			(await row('Demo network').locator('.state').innerText()) === 'Connected' && (await headline()) === 'Frankfurt' && activeVpns().join() === 'Frankfurt');
+			(await row('Demo network').locator('.state').innerText()) === 'Connected' && (await headline()) === 'Frankfurt' && activeVpns().join() === 'Frankfurt (Own VPN)');
 		await row('Demo filter').locator('.connection').click();
 		await eventually('a filter runs next to both', async () =>
-			(await row('Demo filter').locator('.state').innerText()) === 'On' && (await page.locator('#filters').isVisible()) && (await headline()) === 'Frankfurt' && activeVpns().join() === 'Frankfurt');
+			(await row('Demo filter').locator('.state').innerText()) === 'On' && (await page.locator('#filters').isVisible()) && (await headline()) === 'Frankfurt' && activeVpns().join() === 'Frankfurt (Own VPN)');
 		assert.ok(await page.evaluate(() => [...document.querySelectorAll('*')].every((e) => e.scrollWidth <= e.clientWidth || getComputedStyle(e).overflowX !== 'auto')), 'nothing is wider than the window');
 		await shot('plugin-network');
 		await row('Demo tunnel').locator('.connection').click();
@@ -308,7 +327,7 @@ async function main(): Promise<void> {
 		};
 		const isBlocked = () => {
 			try {
-				return !route('1.1.1.1');
+				return /^(own-vpn-lock.)?$/.test(route('1.1.1.1')); // everything vanishes in this device
 			} catch {
 				return true;
 			}
@@ -398,6 +417,9 @@ async function main(): Promise<void> {
 	} finally {
 		await app.close().catch(() => {});
 		cleanUp();
+		try {
+			sh('ip', 'route', 'del', '1.0.0.0/8', 'dev', normalRoute);
+		} catch {} // starting the network again has already removed it
 		rmSync(temp, { recursive: true, force: true });
 	}
 }

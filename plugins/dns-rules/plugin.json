@@ -2,7 +2,7 @@
 	"api": 1,
 	"id": "dns-rules",
 	"name": "DNS rules",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"description": "Block domains, allow only some, or lead them to other addresses.",
 	"run": "plugin.mjs"
 }

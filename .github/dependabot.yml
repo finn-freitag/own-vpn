@@ -4,6 +4,10 @@ updates:
     directory: /desktop
     schedule: { interval: monthly }
     groups: { all: { patterns: ["*"] } }
+  - package-ecosystem: gomod
+    directories: [/plugins, /server/https]
+    schedule: { interval: monthly }
+    groups: { all: { patterns: ["*"] } }
   - package-ecosystem: docker
     directory: /server
     schedule: { interval: monthly }

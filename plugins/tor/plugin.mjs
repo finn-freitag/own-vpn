@@ -17,6 +17,20 @@ const ADDRESS = '198.18.54.1';
 const HELPER_ADDRESS = '198.18.54.2';
 const ADDRESS6 = 'fd4f:7650:4f00::1';
 const HELPER_ADDRESS6 = 'fd4f:7650:4f00::2';
+/**
+ * The router of a network can announce routes to any address, and they would win against a normal default route. So
+ * everything goes to a routing table of its own first, except for addresses that do not exist on the internet.
+ */
+const TABLE = 39270;
+const LOCAL = ['10.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16'];
+const LOCAL6 = ['fc00::/7', 'fe80::/10'];
+/** Addresses of the helper and of .onion sites, they would count as local */
+const OWN6 = 'fd4f:7650:4e00::/39';
+const rules = (all, local, own = []) => [
+	...own.map((to) => `priority 29995 from ${all} to ${to} table ${TABLE}`),
+	...local.map((to) => `priority 30000 from ${all} to ${to} table 254 suppress_prefixlength 0`),
+	`priority 30001 from ${all} table ${TABLE}`,
+].join(', ');
 const CANCELLED = 'The connection was cancelled.';
 const BYPASSED = 'Another program manages the DNS of your system, so others could see which sites you visit. Close other VPN programs and try again.';
 const UNROUTED = 'Another connection has priority over Tor, so your traffic would bypass it. Close other VPN programs and try again.';
@@ -112,8 +126,12 @@ async function start(job) {
 		'connection', 'add', 'save', 'no', 'type', 'tun', 'ifname', NAME, 'con-name', NAME, 'autoconnect', 'no', 'tun.owner', String(process.getuid()),
 		'connection.permissions', `user:${process.env.USER || (await run('id', ['-un'])).trim()}`,
 		'ipv4.method', 'manual', 'ipv4.addresses', `${ADDRESS}/30`, 'ipv4.gateway', HELPER_ADDRESS, 'ipv4.route-metric', '1',
+		'ipv4.routes', `0.0.0.0/1 table=${TABLE}, 128.0.0.0/1 table=${TABLE}`, 'ipv4.routing-rules', rules('0.0.0.0/0', LOCAL),
 		'ipv4.dns', HELPER_ADDRESS, 'ipv4.dns-priority', '-50', 'ipv4.dns-search', '~',
-		...(hasIpv6 ? ['ipv6.method', 'manual', 'ipv6.addresses', `${ADDRESS6}/126`, 'ipv6.gateway', HELPER_ADDRESS6, 'ipv6.route-metric', '1'] : ['ipv6.method', 'disabled']),
+		...(hasIpv6 ? [
+			'ipv6.method', 'manual', 'ipv6.addresses', `${ADDRESS6}/126`, 'ipv6.gateway', HELPER_ADDRESS6, 'ipv6.route-metric', '1',
+			'ipv6.routes', `::/1 table=${TABLE}, 8000::/1 table=${TABLE}`, 'ipv6.routing-rules', rules('::/0', LOCAL6, [OWN6]),
+		] : ['ipv6.method', 'disabled']),
 	]));
 	await step(run('nmcli', ['--wait', '20', 'connection', 'up', NAME]));
 

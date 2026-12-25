@@ -15,6 +15,8 @@ import { createInterface } from 'node:readline';
 const NAME = 'own-vpn-dns'; // device, profile and service
 const DEVICE_ADDRESS = '198.18.53.1';
 const HELPER_ADDRESS = '198.18.53.2';
+/** Its own routing table for the address of the helper. Otherwise a VPN would take the queries, or a route of the network. */
+const TABLE = 39253;
 /** The app gives VPNs -50, the lowest one wins. */
 const PRIORITY = '-100';
 const CANCELLED = 'The connection was cancelled.';
@@ -113,6 +115,7 @@ async function start(job) {
 		'connection', 'add', 'save', 'no', 'type', 'tun', 'ifname', NAME, 'con-name', NAME, 'autoconnect', 'no', 'tun.owner', String(process.getuid()),
 		'connection.permissions', `user:${process.env.USER || (await run('id', ['-un'])).trim()}`,
 		'ipv4.method', 'manual', 'ipv4.addresses', `${DEVICE_ADDRESS}/30`, 'ipv4.never-default', 'yes',
+		'ipv4.routes', `${HELPER_ADDRESS}/32 table=${TABLE}`, 'ipv4.routing-rules', `priority 29980 from 0.0.0.0/0 to ${HELPER_ADDRESS}/32 table ${TABLE}`,
 		'ipv4.dns', HELPER_ADDRESS, 'ipv4.dns-priority', PRIORITY, 'ipv4.dns-search', '~', 'ipv6.method', 'disabled',
 	]));
 	const nmcli = quote(await absolute('nmcli'));

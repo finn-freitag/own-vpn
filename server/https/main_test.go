@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -83,9 +85,42 @@ func receive(t *testing.T, reader *bufio.Reader) (byte, []byte) {
 }
 
 func start(t *testing.T, target string) *httptest.Server {
-	server := httptest.NewTLSServer(handler("secret", target))
+	return startWith(t, target, func() string { return "secret" })
+}
+
+func startWith(t *testing.T, target string, token func() string) *httptest.Server {
+	server := httptest.NewTLSServer(handler(token, target))
 	t.Cleanup(server.Close)
 	return server
+}
+
+func TestRenewedSecret(t *testing.T) {
+	file, err := os.Create(filepath.Join(t.TempDir(), "token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	file.WriteString("secret\n")
+	server := startWith(t, echo(t), func() string { return readToken(file) })
+	conn, reader, _ := open(t, server, "/secret")
+	conn.Write(frame(opPing, nil))
+	if op, _ := receive(t, reader); op != opPong {
+		t.Fatal(op)
+	}
+	file.Truncate(0)
+	if _, _, empty := open(t, server, "/"); empty.StatusCode != 404 {
+		t.Fatal("no secret must not mean that everybody gets in")
+	}
+	file.WriteAt([]byte("other"), 0)
+	conn.Write(frame(opPing, nil))
+	if _, err := reader.ReadByte(); err == nil {
+		t.Fatal("the old connection still works")
+	}
+	_, _, old := open(t, server, "/secret")
+	_, _, renewed := open(t, server, "/other")
+	if old.StatusCode != 404 || renewed.StatusCode != 101 {
+		t.Fatal(old.Status, renewed.Status)
+	}
 }
 
 func TestPackets(t *testing.T) {

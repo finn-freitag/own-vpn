@@ -30,10 +30,10 @@ You need a Linux server with [Docker](https://docs.docker.com/engine/install/) a
 4. Create a configuration for your computer:
 
    ```sh
-   docker exec vpn vpn add laptop > frankfurt.conf
+   (umask 077 && docker exec vpn vpn add laptop > frankfurt.conf)
    ```
 
-   Copy this file to your computer, for example with `scp`, and delete it from the server. It contains a private key, so treat it like a password. Create one configuration per device, two devices cannot share one.
+   Copy this file to your computer, for example with `scp`, and delete it from the server. It contains a private key, so treat it like a password. `umask 077` keeps other users of the server from reading it. Create one configuration per device, two devices cannot share one.
 
 ### Connect without the desktop app
 
@@ -55,6 +55,7 @@ Run these on the server. Changes apply immediately and do not interrupt connecte
 | `docker exec vpn vpn qr NAME` | Show it as QR code |
 | `docker exec vpn vpn list` | List clients with last contact and traffic |
 | `docker exec vpn vpn remove NAME` | Remove a client |
+| `docker exec vpn vpn renew-https` | Change the secret address for [HTTPS](#networks-that-block-vpns), for example after removing a client. All clients need the new one. |
 
 ### Settings
 
@@ -73,7 +74,7 @@ Put these in the `.env` file, then run `docker compose up -d`. Settings marked w
 | `VPN_CLIENT_TO_CLIENT` | `false` | `true` lets clients reach each other |
 | `VPN_MTU` * | | Packet size, try `1280` if some websites do not load |
 
-Keys and clients are stored in the Docker volume `data`. To update, run `docker compose pull && docker compose up -d`.
+Keys and clients are stored in the Docker volume `data`. To update, run `docker compose pull && docker compose up -d`. If you installed the server a while ago, also download `compose.yml` again: newer versions let the part that accepts HTTPS run without any rights.
 
 ### Networks that block VPNs
 
@@ -107,6 +108,8 @@ The app runs on Linux with NetworkManager, which is the default on most desktops
 | Other | the `.AppImage`, make it executable and start it |
 | NixOS, Nix | `nix run github:finn-freitag/own-vpn` |
 
+**Verify a download (optional):** the release contains `SHA256SUMS`. With the [GitHub CLI](https://cli.github.com), `gh attestation verify FILE --repo finn-freitag/own-vpn` shows whether GitHub built the file from this repository. It also works for plugins, and for the server with `oci://ghcr.io/finn-freitag/own-vpn:latest`.
+
 **Use:**
 
 - **Your servers:** choose *Add VPN* and select the configuration file of each server, or paste it.
@@ -134,10 +137,18 @@ By default, your computer uses the normal internet connection if a VPN fails, an
 | **Always** | There is no internet without a VPN. This also applies after a restart as soon as you have logged in, and after logging out again. |
 
 - It works with WireGuard VPNs. *While a VPN is on* has no effect on other VPNs and on plugins such as Tor, *Always* does not allow them.
-- *Allow the local network* keeps printers and other devices reachable. Turn it off in networks that you do not trust, because a malicious network can use it to lead traffic around the VPN.
+- *Allow the local network* keeps printers and other devices reachable, see [Local network](#local-network). Turn it off in networks that you do not trust.
 - Private networks and Tailscale still work next to it. The connection to your VPN server itself is always allowed.
 - Login pages of public Wi-Fi do not open while it blocks. Disconnect or turn it off for a moment.
 - If you uninstall the app while it blocks, delete the connection *Kill switch (Own VPN)* in the network settings of your system.
+
+### Local network
+
+A malicious network can tell your computer to send traffic to certain addresses around the VPN (*TunnelVision*). So with WireGuard and Tor, the app only lets private addresses, such as `192.168.x.x`, use the local network directly. Everything else goes through the VPN.
+
+- In networks that give public addresses to their devices, like some universities, you cannot reach these devices while the VPN is on.
+- Private addresses remain a risk: a malicious network can pretend to be a device in your company or behind your VPN. The DNS servers of your VPN are protected. With the kill switch, you can turn off the local network completely.
+- OpenVPN, OpenConnect and VPNs that you start in the system settings do not have this protection. If the app cannot read the key of a WireGuard VPN, it tells you that this one does not have it either.
 
 ### Connect automatically
 
@@ -165,7 +176,7 @@ To write your own, see [plugins/README.md](plugins/README.md).
 
 The app has no background service and no account. NetworkManager stores and runs the connections, so they also appear in your system settings, stay connected when you close the app, and still work if you uninstall it.
 
-A WireGuard VPN with one of the features above runs as a temporary copy, which your system settings show with *(Own VPN)* behind its name. It disappears when you disconnect. If you start the original there, it connects without these features.
+The app runs a WireGuard VPN as a temporary copy, which your system settings show with *(Own VPN)* behind its name. It disappears when you disconnect. If you start the original there, it connects without the features above and without the protection against malicious networks.
 
 ## Development
 

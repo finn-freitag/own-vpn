@@ -2,6 +2,8 @@ module own-vpn/plugins
 
 go 1.27.4
 
+toolchain go1.27.5
+
 require (
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/miekg/dns v1.1.74

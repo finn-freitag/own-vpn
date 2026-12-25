@@ -109,10 +109,14 @@ test('checks the options of the user', () => {
 function routing(profile: Settings, family: 'ipv4' | 'ipv6' = 'ipv4'): string[] {
 	const plain = (key: string) => ((profile[family]![key]?.value ?? []) as Record<string, { value: unknown }>[]).map((d) => Object.fromEntries(Object.entries(d).map(([k, v]) => [k, v.value])));
 	return [
-		...plain('routing-rules').map((r) => `${r.priority}${r.invert ? ' unmarked' : ''}${r.to ? ` to ${r.to}/${r['to-len']}` : ''}${r['dport-start'] ? ` port ${r['dport-start']}` : ''}${'suppress-prefixlength' in r ? ' specific' : ''} table ${r.table}`),
+		...plain('routing-rules').map((r) => `${r.priority}${r.invert ? ' unmarked' : r.fwmark ? ' marked' : ''}${r.to ? ` to ${r.to}/${r['to-len']}` : ''}${r['dport-start'] ? ` port ${r['dport-start']}` : ''}${'suppress-prefixlength' in r ? ' specific' : ''} table ${r.table}`),
 		...plain('route-data').map((r) => `${r.type ?? 'route'} ${r.dest}/${r.prefix}${r.table ? ` table ${r.table}` : ''}`),
 	];
 }
+/** Rules that let only the local network use the routes of the normal network */
+const local = (priority: number, networks = ['10.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16', '198.18.0.0/15']) =>
+	networks.map((n) => `${priority} to ${n} specific table 254`);
+const local6 = (priority: number) => local(priority, ['fc00::/7', 'fe80::/10']);
 const original = (allowed: string): Settings => ({
 	...wireGuardSettings(parseWireGuard(config(allowed))),
 	connection: { id: new Variant('s', 'Home'), 'interface-name': new Variant('s', 'wg-home') },
@@ -124,14 +128,34 @@ const link = (allowed: string, rest: Partial<Link>): Link => ({
 test('a tunnel takes everything that is not marked', () => {
 	const profile = linkProfile(link('0.0.0.0/0, ::/0', { https: { address: '203.0.113.1', port: 443 } }));
 	assert.deepEqual(routing(profile), [
-		'29990 to 203.0.113.1/32 port 443 table 254', '30000 specific table 254', '30001 unmarked table 39260', 'route 0.0.0.0/0 table 39260',
+		'29990 to 203.0.113.1/32 port 443 table 254', '29992 marked table 254', '29995 to 10.0.0.1/32 table 39260', ...local(30000), '30001 unmarked table 39260', 'route 0.0.0.0/0 table 39260',
 	]);
-	assert.deepEqual(routing(profile, 'ipv6'), ['30000 specific table 254', '30001 unmarked table 39260', 'route ::/0 table 39260']);
+	assert.deepEqual(routing(profile, 'ipv6'), ['29992 marked table 254', ...local6(30000), '30001 unmarked table 39260', 'route ::/0 table 39260']);
 	assert.deepEqual(profile.ipv4!['dns-search']!.value, ['~', 'fritz.box']);
 	const peer = profile.wireguard!.peers!.value[0];
 	assert.deepEqual([peer.endpoint.value, peer['preshared-key'].value], ['203.0.113.1:51820', KEY]);
-	assert.equal(linkProfile(link('0.0.0.0/0', {}), 5000).wireguard!.peers!.value[0].endpoint.value, '127.0.0.1:5000');
+	const https = linkProfile(link('0.0.0.0/0', {}), { port: 5000, source: 5001 }).wireguard!;
+	assert.deepEqual([https.peers!.value[0].endpoint.value, https['listen-port']!.value], ['127.0.0.1:5000', 5001]);
+	assert.equal(linkProfile(link('0.0.0.0/0', { endpoints: [] })).wireguard!.peers!.value[0].endpoint.value, 'vpn.test:51820', 'NetworkManager looks it up');
 	assert.ok(!routing(linkProfile(link('0.0.0.0/0', { lan: false }))).some((r) => r.includes('specific')), 'the local network can be blocked');
+});
+
+test('the network cannot lead traffic to the internet around the VPN', () => {
+	for (const profile of [linkProfile(link('0.0.0.0/0, ::/0', {})), killSwitchProfile({ mode: 'always', lan: true }, [], 0, 'me')]) {
+		for (const family of ['ipv4', 'ipv6'] as const) {
+			const open = routing(profile, family).filter((r) => r.endsWith('table 254') && !r.includes(' marked') && !r.includes(' to '));
+			assert.deepEqual(open, [], 'no rule lets every address use the routes of the network');
+		}
+	}
+	const publicDns = original('0.0.0.0/0');
+	publicDns.ipv4!.dns = new Variant('au', [ipv4Number('9.9.9.9')]);
+	assert.ok(!routing(linkProfile({ ...link('0.0.0.0/0', {}), original: publicDns })).some((r) => r.startsWith('29995')), 'public servers need no rule');
+});
+
+test('does not touch IPv6 if the VPN has none', () => {
+	const ipv4Only = original('0.0.0.0/0');
+	ipv4Only.ipv6 = { method: new Variant('s', 'disabled') };
+	assert.equal(linkProfile({ ...link('0.0.0.0/0', {}), original: ipv4Only }).ipv6!.method!.value, 'disabled');
 });
 
 test('a private network only takes its own addresses and domains', () => {
@@ -152,8 +176,8 @@ test('the second of two VPNs never uses the direct way', () => {
 
 test('the kill switch blocks both IP versions and names', () => {
 	const profile = killSwitchProfile({ mode: 'connected', lan: true }, ['203.0.113.1'], 1, 'me');
-	assert.deepEqual(routing(profile), ['30020 specific table 254', '30021 unmarked table 39262', 'unreachable 0.0.0.0/0 table 39262', 'route 203.0.113.1/32 table 39262']);
-	assert.deepEqual(routing(profile, 'ipv6'), ['30020 specific table 254', '30021 unmarked table 39262', 'unreachable ::/0 table 39262']);
+	assert.deepEqual(routing(profile), [...local(30020), '30021 unmarked table 39262', 'unreachable 0.0.0.0/0 table 39262', 'route 0.0.0.0/0 table 39262', 'route 203.0.113.1/32 table 39262']);
+	assert.deepEqual(routing(profile, 'ipv6'), [...local6(30020), '30021 unmarked table 39262', 'unreachable ::/0 table 39262']);
 	assert.deepEqual(profile.ipv4!['dns-search']!.value, ['~']);
 	const strict = routing(killSwitchProfile({ mode: 'connected', lan: false }, [], 0, 'me'));
 	assert.deepEqual(strict, ['30011 unmarked table 39261', 'unreachable 0.0.0.0/0 table 39261', 'route 0.0.0.0/0 table 39261'], 'also for programs that choose their network device');

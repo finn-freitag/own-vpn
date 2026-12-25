@@ -41,6 +41,7 @@ usage() {
 	  qr NAME                show it as QR code for the WireGuard mobile app
 	  list                   list clients, last contact and traffic
 	  remove NAME            remove a client, its access ends immediately
+	  renew-https            change the secret address for HTTPS, for all clients
 	USAGE
 }
 
@@ -83,8 +84,12 @@ init_data() {
 	[ -s "$DATA/server.key" ] || wg genkey >"$DATA/server.key"
 	[ -s "$DATA/ipv6-prefix" ] ||
 		od -An -N5 -tx1 /dev/urandom | awk '{ print "fd" $1 ":" $2 $3 ":" $4 $5 }' >"$DATA/ipv6-prefix"
-	[ -s "$DATA/https-token" ] ||
-		od -An -N16 -tx1 /dev/urandom | tr -d ' \n' >"$DATA/https-token"
+	[ -s "$DATA/https-token" ] || new_https_token
+}
+
+# Overwrites the file instead of replacing it, because vpn-https keeps it open.
+new_https_token() {
+	od -An -N16 -tx1 /dev/urandom | tr -d ' \n' >"$DATA/https-token"
 }
 
 server_config() {
@@ -206,12 +211,11 @@ remove_firewall() {
 
 # All rules live in chains of their own and only concern the VPN interface.
 add_firewall() {
-	ipt=$1 source=$2 link_local=$3
+	ipt=$1 source=$2 metadata=$3
 	$ipt -w -N OWNVPN
 	$ipt -w -A OWNVPN -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 	$ipt -w -A OWNVPN -o $IF -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-	# Cloud providers hand out server credentials on link-local addresses.
-	$ipt -w -A OWNVPN -d "$link_local" -j DROP
+	for address in $metadata; do $ipt -w -A OWNVPN -d "$address" -j DROP; done
 	if [ "$CLIENT_TO_CLIENT" = true ]; then
 		$ipt -w -A OWNVPN -i $IF -o $IF -j ACCEPT
 	fi
@@ -262,9 +266,11 @@ run() {
 	[ -z "$MTU" ] || ip link set $IF mtu "$MTU"
 	ip link set $IF up
 	remove_firewall
-	add_firewall "$IPT4" "$SUBNET" 169.254.0.0/16
+	# Cloud providers hand out server credentials on these addresses: most of them on link-local ones, Alibaba
+	# Cloud on 100.100.100.200, and AWS also on fd00:ec2::254.
+	add_firewall "$IPT4" "$SUBNET" "169.254.0.0/16 100.100.100.200"
 	if ip addr add "$NET6::1/64" dev $IF 2>/dev/null; then
-		add_firewall "$IPT6" "$NET6::/64" fe80::/10
+		add_firewall "$IPT6" "$NET6::/64" "fe80::/10 fd00:ec2::254"
 	else
 		log "IPv6 is not available in this container, clients only get IPv4"
 	fi
@@ -290,7 +296,7 @@ command=${1:-help}
 [ $# -eq 0 ] || shift
 case $command in
 	help | -h | --help) usage; exit ;;
-	add | show | qr | list | remove | run) check_settings ;;
+	add | show | qr | list | remove | renew-https | run) check_settings ;;
 	*) usage >&2; exit 1 ;;
 esac
 
@@ -323,5 +329,13 @@ case $command in
 		rm -r "${CLIENTS:?}/$1"
 		apply
 		log "removed client '$1'"
+		[ -z "$HTTPS_URL" ] || log "it still knows the address for HTTPS, which is useless without a client. To change it for everyone: vpn renew-https"
+		;;
+	renew-https)
+		[ -n "$HTTPS_URL" ] || die "connections over HTTPS are turned off"
+		lock
+		new_https_token
+		log "the old address for HTTPS stops working. Copy the new one into the app on every device:"
+		echo "$HTTPS_URL/$(cat "$DATA/https-token")"
 		;;
 esac

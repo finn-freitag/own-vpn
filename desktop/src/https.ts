@@ -5,7 +5,7 @@
  * It is a program of its own, so that the VPN stays connected when the app is closed. It ends when the network
  * device of the connection disappears.
  *
- *   OWN_VPN_URL=https://example.com/TOKEN node https.cjs ADDRESS LOCAL_PORT DEVICE
+ *   OWN_VPN_URL=https://example.com/TOKEN node https.cjs ADDRESS LOCAL_PORT DEVICE WIREGUARD_PORT
  */
 import { createSocket } from 'node:dgram';
 import { randomBytes } from 'node:crypto';
@@ -21,7 +21,7 @@ const PING_INTERVAL = 10_000;
 /** The server answers every ping. Without an answer, the network has probably changed. */
 const SILENCE = 16_000;
 
-const [address = '', port = '', device = ''] = process.argv.slice(2);
+const [address = '', port = '', device = '', wireguard = ''] = process.argv.slice(2);
 const url = new URL(process.env.OWN_VPN_URL!);
 const host = url.hostname.replace(/^\[|\]$/g, '');
 
@@ -38,14 +38,13 @@ function frame(op: number, data: Uint8Array): Buffer {
 }
 
 const udp = createSocket('udp4');
-let wireguard = 0;
 /** The latest packet before the connection was ready. WireGuard would only repeat it after five seconds. */
 let early: Buffer | undefined;
 let tunnel: TLSSocket | undefined;
 let delay = 500;
 
 udp.on('message', (packet, from) => {
-	wireguard = from.port;
+	if (from.port !== Number(wireguard)) return; // every program on this computer can send something here
 	if (!tunnel) early = packet;
 	else if (tunnel.writableLength < QUEUE) tunnel.write(frame(BINARY, packet));
 });
@@ -100,7 +99,7 @@ function open(): void {
 			if (buffer.length < header) break;
 			const end = header + (short === 126 ? buffer.readUInt16BE(2) : short);
 			if (buffer.length < end) break;
-			if (buffer[0] === (0x80 | BINARY) && wireguard) udp.send(buffer.subarray(header, end), wireguard, '127.0.0.1');
+			if (buffer[0] === (0x80 | BINARY)) udp.send(buffer.subarray(header, end), Number(wireguard), '127.0.0.1');
 			buffer = buffer.subarray(end);
 		}
 	});

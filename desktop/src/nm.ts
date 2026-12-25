@@ -9,9 +9,9 @@ import { networkInterfaces, userInfo } from 'node:os';
 import { promisify } from 'node:util';
 import { Message, MessageType, systemBus, Variant, type MessageBus } from '@jellybrick/dbus-next';
 import type { Joined } from './auto.ts';
-import { startHttps, stopHttps } from './https-service.ts';
+import { freePort, startHttps, stopHttps } from './https-service.ts';
 import {
-	DEFAULT_MTU, HTTPS, KILL_SWITCH, killSwitchProfile, killSwitchText, linkProfile, ORIGIN, PART, wireGuardSettings, withSecrets,
+	DEFAULT_MTU, dnsAddresses, HTTPS, KILL_SWITCH, killSwitchProfile, killSwitchText, linkProfile, ORIGIN, PART, wireGuardSettings, withSecrets,
 	type Endpoint, type Link, type Settings,
 } from './profiles.ts';
 import type { Settings as AppSettings } from './settings.ts';
@@ -104,6 +104,13 @@ interface Known {
 	locks: Lock[];
 }
 
+/** The keys of this VPN are not available to the app, for example because the desktop keeps them. */
+class UnreadableKey extends Error {
+	constructor() {
+		super('The private key of this VPN cannot be read. Remove it and add its configuration again.');
+	}
+}
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const run = promisify(execFile);
 
@@ -118,9 +125,10 @@ async function nmcli(...args: string[]): Promise<string> {
 
 /**
  * Talks to NetworkManager, which stores and runs the VPN connections.
- * Emits "change" whenever something about them may have changed.
+ * Emits "change" whenever something about them may have changed, and "unprotected" with the name of a VPN that had to
+ * start without our routing rules.
  */
-export class NetworkManager extends EventEmitter<{ change: [] }> implements Source {
+export class NetworkManager extends EventEmitter<{ change: []; unprotected: [name: string] }> implements Source {
 	private bus: MessageBus;
 	private reasons = new Map<string, number>();
 	/** The latest request to start a connection, it must be visible before a disconnect looks for active ones. */
@@ -319,10 +327,14 @@ export class NetworkManager extends EventEmitter<{ change: [] }> implements Sour
 	async connect(id: string): Promise<void> {
 		const profile = await this.find(id);
 		const { options } = profile;
-		const special = options && (options.role === 'network' || options.via || options.https !== 'never' || this.settings.killSwitch.mode !== 'off');
-		if (!special) return this.activate(profile);
-
-		await this.starts(id, (cancel) => this.connectCopies(profile, options, cancel));
+		if (!options) return this.activate(profile);
+		try {
+			await this.starts(id, (cancel) => this.connectCopies(profile, options, cancel));
+		} catch (error) {
+			if (!(error instanceof UnreadableKey) || !this.isPlain(options)) throw error;
+			await this.activate(profile);
+			this.emit('unprotected', profile.name);
+		}
 	}
 
 	async disconnect(id: string): Promise<void> {
@@ -346,6 +358,11 @@ export class NetworkManager extends EventEmitter<{ change: [] }> implements Sour
 		} finally {
 			this.ending.delete(id);
 		}
+	}
+
+	/** Whether NetworkManager could run it on its own, except for the protection against routes of the network */
+	private isPlain(options: WireGuardOptions): boolean {
+		return options.role === 'tunnel' && !options.via && options.https === 'never' && this.settings.killSwitch.mode === 'off';
 	}
 
 	private async activate(profile: Profile): Promise<void> {
@@ -373,7 +390,7 @@ export class NetworkManager extends EventEmitter<{ change: [] }> implements Sour
 		}
 	}
 
-	// ---- WireGuard with more than NetworkManager offers, see profiles.ts ----
+	// ---- WireGuard with our own routing rules, see profiles.ts ----
 
 	/** Looks up the addresses of the servers. This works better before the current VPN ends or the kill switch starts. */
 	async prepare(id: string): Promise<void> {
@@ -383,8 +400,11 @@ export class NetworkManager extends EventEmitter<{ change: [] }> implements Sour
 
 	private async originalOf(path: string): Promise<Settings> {
 		const settings = (await this.call(path, PROFILE, 'GetSettings')) as Settings;
-		const all = withSecrets(settings, (await this.call(path, PROFILE, 'GetSecrets', 's', ['wireguard'])) as Settings);
-		if (!all.wireguard!['private-key']?.value) throw new Error('The private key of this VPN cannot be read. Remove it and add its configuration again.');
+		const secrets = await this.call(path, PROFILE, 'GetSecrets', 's', ['wireguard']).catch(() => {
+			throw new UnreadableKey();
+		});
+		const all = withSecrets(settings, secrets as Settings);
+		if (!all.wireguard!['private-key']?.value) throw new UnreadableKey();
 		return all;
 	}
 
@@ -428,7 +448,8 @@ export class NetworkManager extends EventEmitter<{ change: [] }> implements Sour
 				original,
 				origin: profile.id,
 				username: userInfo().username,
-				endpoints: await Promise.all(peers.map((p) => this.endpoint(p.endpoint?.value))),
+				// NetworkManager looks up names again if the server moves, so leave that to it where possible.
+				endpoints: rest.kind === 'tunnel' && this.isPlain(options) ? [] : await Promise.all(peers.map((p) => this.endpoint(p.endpoint?.value))),
 				https: url && { address: await this.resolve(url.hostname.replace(/^\[|\]$/g, '')), port: Number(url.port || 443) },
 				lan: lan || mode === 'off',
 				killSwitch: mode !== 'off',
@@ -487,11 +508,15 @@ export class NetworkManager extends EventEmitter<{ change: [] }> implements Sour
 		const device: string = link.original.connection!['interface-name']!.value;
 		const url = this.settings.connections[own]?.httpsUrl;
 		if (https && (!url || !link.https)) throw new Error('The address for HTTPS is missing.');
-		const port = https ? await startHttps(link.origin, url!, link.https!.address, device) : undefined;
+		let local: { port: number; source: number } | undefined;
+		if (https) {
+			const source: number = link.original.wireguard!['listen-port']?.value || (await freePort('0.0.0.0'));
+			local = { source, port: await startHttps(link.origin, url!, link.https!.address, device, source) };
+		}
 		const part = link.kind === 'hop' ? 'hop' : 'main';
 		const old = (await this.known()).copies.filter((c) => c.origin === link.origin && c.part === part && c.active);
 		await this.deactivate(old.map((c) => c.active!));
-		this.activation = this.addAndActivate(linkProfile(link, port), 'volatile');
+		this.activation = this.addAndActivate(linkProfile(link, local), 'volatile');
 		await this.activated((await this.activation) as string);
 		if (!https && old.some((c) => c.https)) await stopHttps(link.origin);
 		return device;
@@ -722,10 +747,7 @@ export class NetworkManager extends EventEmitter<{ change: [] }> implements Sour
 				[...new Set<string>([4, 6].flatMap((v) => get(`ipv${v}`, 'dns-search') ?? []))],
 			);
 			const options = { ...defaults, ...this.settings.connections[uuid] };
-			const servers = [
-				...(get('ipv4', 'dns') ?? []).map(ipv4Text),
-				...(get('ipv6', 'dns') ?? []).map((d: Buffer) => d.toString('hex').replace(/(.{4})(?!$)/g, '$1:')),
-			];
+			const servers = dnsAddresses(settings);
 			return {
 				...base,
 				role: options.role,
@@ -774,12 +796,6 @@ function interfaceName(name: string, used: Set<string | undefined>): string {
 	for (let i = 2; used.has(result); i++) result = base + i;
 	return result;
 }
-
-const ipv4Text = (n: number) => {
-	const bytes = Buffer.alloc(4);
-	bytes.writeUInt32LE(n);
-	return bytes.join('.');
-};
 
 /** Waits until the server has answered, that is until something was received. */
 async function answers(device: string, timeout: number, cancel: AbortSignal): Promise<boolean> {

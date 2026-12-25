@@ -29,6 +29,9 @@ services:
     cap_add:
       - NET_ADMIN
       - NET_RAW
+      # Only to give up all rights in the part that accepts HTTPS
+      - SETGID
+      - SETUID
     security_opt:
       - no-new-privileges:true
     sysctls:

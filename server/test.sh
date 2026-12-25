@@ -35,7 +35,7 @@ vpn() { docker exec $P-server vpn "$@"; }
 start_server() {
 	# The same restrictions as in compose.yml
 	docker create --name $P-server --network $P-outside --read-only --tmpfs /run \
-		--cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --security-opt no-new-privileges \
+		--cap-drop ALL --cap-add NET_ADMIN --cap-add NET_RAW --cap-add SETGID --cap-add SETUID --security-opt no-new-privileges \
 		--sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.disable_ipv6=0 \
 		--sysctl net.ipv6.conf.default.disable_ipv6=0 --sysctl net.ipv6.conf.all.forwarding=1 \
 		-v $P-data:/data -e VPN_HOST=$P-server -e VPN_CLIENTS=first -e VPN_HTTPS_PORT=8443 "$@" "$IMAGE" >/dev/null
@@ -100,6 +100,8 @@ refuse "clients cannot reach each other" docker exec $P-client ping -c1 -W2 10.7
 docker exec $P-server ip addr add 169.254.169.254/32 dev lo
 docker exec $P-server ip route add 169.254.170.2/32 via "$TARGET"
 docker exec $P-client ping -c1 -W1 169.254.170.2 >/dev/null 2>&1 || true
+expect "all known cloud metadata addresses are blocked" sh -c \
+	"docker exec $P-server iptables -S OWNVPN | grep -q -- '-d 100.100.100.200/32 -j DROP' && docker exec $P-server ip6tables -S OWNVPN | grep -q -- '-d fd00:ec2::254/128 -j DROP'"
 expect "cloud metadata addresses are blocked" sh -c \
 	"docker exec $P-server iptables -nvxL OWNVPN | awk '/169.254.0.0/ && \$1 > 0 { found = 1 } END { exit !found }'"
 
@@ -121,6 +123,13 @@ docker exec -u 0 $P-client apk add -q --no-cache openssl >/dev/null
 ok "accepts connections over HTTPS"
 [ "$(websocket wrong)$(https "${url##*/}")$(https '')" = 404404404 ] || fail "looks like an empty website to others"
 ok "looks like an empty website to others"
+
+status=$(docker exec $P-server sh -c 'cat /proc/$(pidof vpn-https)/status')
+expect "the program for HTTPS has no rights" sh -c "echo '$status' | grep -q '^Uid:.*65534.*65534' && echo '$status' | grep -q '^CapEff:.*0000000000000000'"
+old=${url##*/}
+url=$(vpn renew-https 2>/dev/null)
+[ "$(websocket "$old")$(websocket "${url##*/}")" = 404101 ] || fail "the secret for HTTPS can be renewed"
+ok "the secret for HTTPS can be renewed"
 
 refuse "duplicate names are rejected" vpn add second
 refuse "path-like names are rejected" vpn add ../evil

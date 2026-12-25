@@ -76,7 +76,8 @@ test('changes the routes only when Tor is connected', async () => {
 	await connecting;
 	const { state, exclusive, role } = await row();
 	assert.deepEqual({ state, exclusive, role }, { state: 'on', exclusive: true, role: 'tunnel' });
-	assert.match(log(), /add save no type tun .* ipv4\.gateway 198\.18\.54\.2 ipv4\.route-metric 1 ipv4\.dns 198\.18\.54\.2 ipv4\.dns-priority -50/);
+	assert.match(log(), /add save no type tun .* ipv4\.gateway 198\.18\.54\.2 ipv4\.route-metric 1 ipv4\.routes .* ipv4\.dns 198\.18\.54\.2 ipv4\.dns-priority -50/);
+	assert.doesNotMatch(log(), /from \S+ table 254/, 'only local addresses may use the routes of the network');
 
 	await stop();
 	assert.ok(has('service'), 'keeps running without the app');

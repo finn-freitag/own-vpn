@@ -1,7 +1,7 @@
 import { isIPv4, isIPv6 } from 'node:net';
 import { Variant } from '@jellybrick/dbus-next';
 import type { KillSwitch } from './types.ts';
-import { ipv6Bytes, routesAll, type WireGuardConfig } from './wireguard.ts';
+import { contains, ipv6Bytes, routesAll, type WireGuardConfig } from './wireguard.ts';
 
 /** A profile of NetworkManager, as it is sent over D-Bus */
 export type Settings = Record<string, Record<string, Variant<any>>>;
@@ -70,12 +70,14 @@ export function ipv4Number(ip: string): number {
 //
 //   29990  the HTTPS connection to the VPN server       → normal network
 //   29991  addresses of a private network               → main table, which leads into its VPN
-//   30000  everything with a route of its own (LAN)     → main table, without its default route
+//   29992  everything that WireGuard has encrypted      → normal network
+//   29995  DNS servers of the VPN                       → VPN
+//   30000  the local network, see LOCAL                 → main table, without its default route
 //   30001  everything that is not marked                → VPN
 //   30010  like 30000, part of the kill switch
 //   30011  everything that is not marked                → unreachable, the kill switch
 //
-// WireGuard marks the packets that it has encrypted. They skip these rules and use the normal network.
+// WireGuard marks the packets that it has encrypted. They skip the later rules and use the normal network.
 
 export const MARK = 0x0f56;
 const MAIN = 254;
@@ -87,10 +89,17 @@ const NETWORK_METRIC = 2000;
 const DEFAULT_DNS = ['9.9.9.9', '149.112.112.112'];
 
 type Family = 4 | 6;
+
+/**
+ * What counts as the local network. The router of a network can announce routes to any address, and they would win
+ * against the VPN. So only addresses that do not exist on the internet may use them (an attack known as TunnelVision).
+ * 100.64.0.0/10 is for providers, and 198.18.0.0/15 for tests and for virtual devices of programs on this computer.
+ */
+const LOCAL = ['10.0.0.0/8', '100.64.0.0/10', '169.254.0.0/16', '172.16.0.0/12', '192.168.0.0/16', '198.18.0.0/15', 'fc00::/7', 'fe80::/10'];
 type Dict = Record<string, Variant<any>>;
 
 interface Route { to: string; table?: number; metric?: number; unreachable?: boolean }
-interface Rule { priority: number; family?: Family; to?: string; tcpPort?: number; unmarked?: boolean; noDefault?: boolean; table: number }
+interface Rule { priority: number; family?: Family; to?: string; tcpPort?: number; marked?: boolean; unmarked?: boolean; noDefault?: boolean; table: number }
 
 const familyOf = (address: string): Family => (address.includes(':') ? 6 : 4);
 export const single = (address: string) => `${address}/${familyOf(address) === 4 ? 32 : 128}`;
@@ -119,7 +128,8 @@ function ruleData(rule: Rule, family: Family): Dict {
 			'dport-start': new Variant('q', rule.tcpPort),
 			'dport-end': new Variant('q', rule.tcpPort),
 		}),
-		...(rule.unmarked && { invert: new Variant('b', true), fwmark: new Variant('u', MARK), fwmask: new Variant('u', 0xffffffff) }),
+		...(rule.unmarked && { invert: new Variant('b', true) }),
+		...((rule.marked || rule.unmarked) && { fwmark: new Variant('u', MARK), fwmask: new Variant('u', 0xffffffff) }),
 		...(rule.noDefault && { 'suppress-prefixlength': new Variant('i', 0) }),
 	};
 }
@@ -142,6 +152,8 @@ export interface Endpoint {
 	port: number;
 }
 
+const localRules = (priority: number): Rule[] => LOCAL.map((to) => ({ priority, to, table: MAIN, noDefault: true }));
+
 const endpointText = ({ address, port }: Endpoint) => (familyOf(address) === 6 ? `[${address}]:${port}` : `${address}:${port}`);
 
 export interface Link {
@@ -152,7 +164,7 @@ export interface Link {
 	/** Id of the connection in the app. For a hop, that is the second VPN. */
 	origin: string;
 	username: string;
-	/** Resolved endpoint of each peer */
+	/** Resolved endpoint of each peer. Without one, NetworkManager looks it up itself. */
 	endpoints: (Endpoint | undefined)[];
 	/** Server that can carry the packets over HTTPS */
 	https?: Endpoint;
@@ -176,12 +188,29 @@ export const PART = 'own-vpn.part';
 export const HTTPS = 'own-vpn.https';
 export const KILL_SWITCH = 'own-vpn.kill-switch';
 
-/** With a port, WireGuard sends its packets to https.ts on this computer. */
-export function linkProfile(link: Link, httpsPort?: number): Settings {
+/** DNS servers of a profile as text */
+export function dnsAddresses(settings: Settings): string[] {
+	const ipv4 = (settings.ipv4?.dns?.value ?? []) as number[];
+	const ipv6 = (settings.ipv6?.dns?.value ?? []) as Uint8Array[];
+	return [
+		...ipv4.map((n) => {
+			const bytes = Buffer.alloc(4);
+			bytes.writeUInt32LE(n);
+			return bytes.join('.');
+		}),
+		...ipv6.map((bytes) => Buffer.from(bytes).toString('hex').replace(/(.{4})(?!$)/g, '$1:')),
+	];
+}
+
+/**
+ * With "local", WireGuard sends its packets to https.ts on this computer, which waits at "port". It only accepts
+ * packets from "source", so that other users of this computer cannot interfere.
+ */
+export function linkProfile(link: Link, local?: { port: number; source: number }): Settings {
 	const { original, kind, lan, killSwitch } = link;
 	const value = (section: string, key: string) => original[section]?.[key]?.value;
 	const peers: Dict[] = value('wireguard', 'peers') ?? [];
-	const https = httpsPort && link.endpoints.findIndex((e) => e);
+	const https = local && link.endpoints.findIndex((e) => e);
 	const servers = link.endpoints.filter((e) => !!e).map((e) => single(e.address));
 	const networks = link.networks ?? [];
 
@@ -191,7 +220,10 @@ export function linkProfile(link: Link, httpsPort?: number): Settings {
 	if (kind === 'tunnel') {
 		const allowed = peers.flatMap((p) => p['allowed-ips']?.value as string[] ?? []);
 		routes.push(...allowed.map((to) => ({ to, table: TUNNEL })));
-		if (lan) rules.push({ priority: 30000, table: MAIN, noDefault: true });
+		rules.push({ priority: 29992, table: MAIN, marked: true });
+		// They often have private addresses, which the local network could claim.
+		rules.push(...dnsAddresses(original).filter((a) => contains(LOCAL, a)).map((a) => ({ priority: 29995, to: single(a), table: TUNNEL })));
+		if (lan) rules.push(...localRules(30000));
 		rules.push({ priority: 30001, table: TUNNEL, unmarked: true });
 		// If the first VPN fails, nothing may go directly to the second server.
 		if (link.behind) routes.push(...servers.map((to) => ({ to, metric: 9000, unreachable: true })));
@@ -205,7 +237,7 @@ export function linkProfile(link: Link, httpsPort?: number): Settings {
 		const addresses: Dict[] = value(section, 'address-data') ?? [];
 		const own = routing(family, routes, rules);
 		if (!addresses.length) {
-			const needed = own['route-data'] || rules.some((r) => r.to && familyOf(r.to) === family);
+			const needed = own['route-data'] || rules.some((r) => r.to && !r.noDefault && familyOf(r.to) === family);
 			return needed ? { method: new Variant('s', 'link-local'), ...own } : { method: new Variant('s', 'disabled') };
 		}
 		return {
@@ -253,11 +285,12 @@ export function linkProfile(link: Link, httpsPort?: number): Settings {
 			...wireguard,
 			peers: new Variant('aa{sv}', peers.map((peer, i) => ({
 				...peer,
-				...(link.endpoints[i] && { endpoint: new Variant('s', i === https ? `127.0.0.1:${httpsPort}` : endpointText(link.endpoints[i])) }),
+				...(link.endpoints[i] && { endpoint: new Variant('s', i === https ? `127.0.0.1:${local!.port}` : endpointText(link.endpoints[i])) }),
 				// Makes WireGuard contact the server at once, the app waits for the answer.
 				...(link.https && !peer['persistent-keepalive']?.value && { 'persistent-keepalive': new Variant('u', 25) }),
 			}))),
 			fwmark: new Variant('u', MARK),
+			...(local && { 'listen-port': new Variant('u', local.source) }),
 			...(smaller && { mtu: new Variant('u', smaller) }),
 			'peer-routes': new Variant('b', false),
 			// NetworkManager then lets the firewall mark the answers of the server too, so that strict firewalls accept them.
@@ -267,7 +300,7 @@ export function linkProfile(link: Link, httpsPort?: number): Settings {
 		},
 		ipv4: ip(4),
 		ipv6: ip(6),
-		user: { data: new Variant('a{ss}', { [ORIGIN]: link.origin, [PART]: kind === 'hop' ? 'hop' : 'main', ...(httpsPort && { [HTTPS]: 'yes' }) }) },
+		user: { data: new Variant('a{ss}', { [ORIGIN]: link.origin, [PART]: kind === 'hop' ? 'hop' : 'main', ...(local && { [HTTPS]: 'yes' }) }) },
 	};
 }
 
@@ -297,16 +330,16 @@ export const killSwitchText = ({ mode, lan }: KillSwitch, servers: string[]) => 
  *
  * Firewalls and the kernel drop the answers of a server that they have no route to. So the servers get a route into
  * the device, where everything vanishes. It is only for this check, WireGuard's marked packets do not use it.
- * Without the local network, the router is affected too: the computer would not even answer when it asks for the
- * hardware address. Its address is not known here, so then everything has this route. Programs wait a while then,
- * instead of failing at once. The unreachable route stays behind it, because this one does not count for programs that
+ * The router can be affected too, if its address does not count as local: the computer would not even answer when it
+ * asks for the hardware address. Its address is not known here, so everything has this route. Programs wait a while
+ * then, instead of failing at once. The unreachable route stays behind it, because this one does not count for programs that
  * choose their network device themselves.
  */
 export function killSwitchProfile({ mode, lan }: KillSwitch, servers: string[], variant: 0 | 1, username: string): Settings {
 	const table = LOCK + variant;
 	const priority = 30010 + variant * 10;
 	const rules: Rule[] = [
-		...(lan ? [{ priority, table: MAIN, noDefault: true }] : []),
+		...(lan ? localRules(priority) : []),
 		{ priority: priority + 1, table, unmarked: true },
 	];
 	const ip = (family: Family, address: string): Dict => ({
@@ -314,7 +347,7 @@ export function killSwitchProfile({ mode, lan }: KillSwitch, servers: string[], 
 		'address-data': new Variant('aa{sv}', [{ address: new Variant('s', address), prefix: new Variant('u', family === 4 ? 32 : 128) }]),
 		...routing(family, [
 			{ to: family === 4 ? '0.0.0.0/0' : '::/0', table, unreachable: true, metric: 9000 },
-			...(lan || family === 6 ? [] : [{ to: '0.0.0.0/0', table }]),
+			...(family === 6 ? [] : [{ to: '0.0.0.0/0', table }]),
 			...servers.map((server) => ({ to: single(server), table })),
 		], rules),
 	});
