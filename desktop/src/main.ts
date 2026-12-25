@@ -1,13 +1,15 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell, Tray } from 'electron';
-import { readFileSync } from 'node:fs';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, shell, Tray } from 'electron';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { AutoConnect } from './auto.ts';
+import { Autostart } from './autostart.ts';
 import { setHttpsProgram } from './https-service.ts';
 import { NetworkManager } from './nm.ts';
 import { Plugins, type Plugin } from './plugins.ts';
 import { Settings } from './settings.ts';
 import { Switcher, type Guard } from './switcher.ts';
-import type { Changes, Connection, KillSwitch, OpenConnect, PickedFile, Snapshot } from './types.ts';
+import type { Auto, Changes, Connection, KillSwitch, OpenConnect, PickedFile, Snapshot } from './types.ts';
 import { cleanOptions } from './wireguard.ts';
 
 const settings = new Settings(path.join(app.getPath('userData'), 'settings.json'));
@@ -28,21 +30,53 @@ const guard: Guard = {
 	},
 	active: () => nm.locked(),
 };
-const switcher = new Switcher([nm], () => void refresh(), guard);
+const switcher = new Switcher([nm], () => {
+	void refresh();
+	if (ready) void auto.check();
+}, guard);
+const auto = new AutoConnect({
+	networks: () => nm.networks(),
+	portal: () => nm.portal(),
+	list: () => switcher.list(),
+	connect: (id) => switcher.connect(id),
+	disconnect: () => switcher.disconnect(),
+	options: () => ({ ...settings.auto, keep: settings.killSwitch.mode === 'always' }),
+	endedByUser: () => nm.endedByUser,
+	notify: (body) => {
+		const notification = new Notification({ title: 'Own VPN', body });
+		notification.on('click', showWindow);
+		notification.show();
+	},
+}, () => void refresh());
+const autostart = new Autostart(process.env.XDG_CONFIG_HOME || path.join(app.getPath('home'), '.config'), startCommand());
 const plugins = new Plugins(path.join(process.env.XDG_DATA_HOME || path.join(app.getPath('home'), '.local/share'), 'own-vpn'));
 const labelsFile = path.join(app.getPath('userData'), 'labels.json');
 let labels: Record<string, string> = {};
 let window: BrowserWindow | undefined;
 let tray: Tray | undefined;
 let quitting = false;
+/** The settings are loaded and NetworkManager is there */
+let ready = false;
+
+/** How the desktop can start the app again */
+function startCommand(): string[] {
+	const { APPIMAGE, PATH = '' } = process.env;
+	const options = ['--no-sandbox'].filter((o) => process.argv.includes(o));
+	if (APPIMAGE) return [APPIMAGE, ...options, '--hidden'];
+	if (app.isPackaged) return [process.execPath, ...options, '--hidden'];
+	// Installed with Nix: the path of the command stays the same after an update.
+	const installed = PATH.split(':').map((folder) => path.join(folder, 'own-vpn')).find((file) => path.isAbsolute(file) && existsSync(file));
+	return installed ? [installed, ...options, '--hidden'] : [process.execPath, app.getAppPath(), ...options, '--hidden'];
+}
 
 // ---- State ----
 
-let latest: Snapshot = { connections: [], plugins: [], killSwitch: { ...settings.killSwitch, active: false } };
+let latest: Snapshot = { connections: [], plugins: [], killSwitch: { ...settings.killSwitch, active: false }, auto: { ...settings.auto, autostart: false, networks: [] } };
 /** Per connection: when the server was last heard, to notice when it stops answering */
 const heard = new Map<string, { received: number; sent: number; at: number }>();
 
 async function takeSnapshot(): Promise<Snapshot> {
+	const autoState = { ...settings.auto, autostart: await autostart.enabled(), networks: [], status: auto.status, error: auto.error };
 	try {
 		const connections = (await switcher.list()).map((listed): Connection => {
 			const connection: Connection = { ...listed, label: labels[listed.id] ?? defaultLabel(listed.name) };
@@ -50,10 +84,15 @@ async function takeSnapshot(): Promise<Snapshot> {
 			return connection;
 		});
 		for (const c of connections) if (c.silent) otherWay(c);
-		return { connections, plugins: plugins.installed.map((p) => p.info), killSwitch: { ...settings.killSwitch, active: settings.killSwitch.mode !== 'off' && (await nm.locked()) } };
+		return {
+			connections,
+			plugins: plugins.installed.map((p) => p.info),
+			killSwitch: { ...settings.killSwitch, active: settings.killSwitch.mode !== 'off' && (await nm.locked()) },
+			auto: { ...autoState, networks: await nm.networks() },
+		};
 	} catch (error) {
 		console.error(error);
-		return { connections: [], plugins: plugins.installed.map((p) => p.info), killSwitch: { ...settings.killSwitch, active: false }, problem: 'NetworkManager is not running. Own VPN needs it to manage connections.' };
+		return { connections: [], plugins: plugins.installed.map((p) => p.info), killSwitch: { ...settings.killSwitch, active: false }, auto: autoState, problem: 'NetworkManager is not running. Own VPN needs it to manage connections.' };
 	}
 }
 
@@ -183,7 +222,7 @@ function updateTray(): void {
 		checked: c.state === 'on',
 		click: () => {
 			trayState = ''; // the click toggled the check mark, set it to the real state again
-			void fromTray(c.state === 'on' ? switcher.disconnect(c.id) : switcher.connect(c.id));
+			void fromTray(c.state === 'on' ? disconnect(c.id) : connect(c.id));
 		},
 	});
 	tray.setContextMenu(
@@ -191,7 +230,7 @@ function updateTray(): void {
 			...tunnels.map(item),
 			...others.filter((list) => list.length).flatMap((list) => [{ type: 'separator' as const }, ...list.map(item)]),
 			{ type: 'separator' },
-			{ label: unblock ? 'Unblock' : 'Disconnect', enabled: !!current || unblock, click: () => void fromTray(switcher.disconnect()) },
+			{ label: unblock ? 'Unblock' : 'Disconnect', enabled: !!current || unblock, click: () => void fromTray(disconnect()) },
 			{ label: 'Open Own VPN', click: showWindow },
 			{ label: 'Quit', click: () => app.quit() },
 		]),
@@ -210,6 +249,17 @@ async function fromTray(action: Promise<void>): Promise<void> {
 }
 
 // ---- Requests of the window ----
+
+const isTunnel = (id: string) => latest.connections.find((c) => c.id === id)?.role === 'tunnel';
+
+function connect(id: string): Promise<void> {
+	return auto.hold(() => switcher.connect(id), isTunnel(id) ? 'connect' : undefined);
+}
+
+/** Without an id: the current tunnel */
+function disconnect(id?: string): Promise<void> {
+	return auto.hold(() => switcher.disconnect(id), id === undefined || isTunnel(id) ? 'disconnect' : undefined);
+}
 
 function cleanName(value: unknown): string {
 	const name = String(value).trim();
@@ -242,8 +292,8 @@ const requests = {
 		await refresh();
 		return latest;
 	},
-	connect: (id: string) => switcher.connect(String(id)),
-	disconnect: (id?: string) => switcher.disconnect(id === undefined ? undefined : String(id)),
+	connect: (id: string) => connect(String(id)),
+	disconnect: (id?: string) => disconnect(id === undefined ? undefined : String(id)),
 	pickFile: async (): Promise<PickedFile | null> => {
 		const { filePaths } = await dialog.showOpenDialog(window!, {
 			title: 'Choose a VPN configuration',
@@ -292,7 +342,9 @@ const requests = {
 	},
 	setKillSwitch: async ({ mode, lan }: KillSwitch) => {
 		const before = settings.killSwitch.mode;
-		settings.killSwitch = { mode: (['connected', 'always'] as const).find((m) => m === mode) ?? 'off', lan: !!lan };
+		const next: KillSwitch = { mode: (['connected', 'always'] as const).find((m) => m === mode) ?? 'off', lan: !!lan };
+		if (next.mode === before && next.lan === settings.killSwitch.lan) return; // do not restart the VPN for nothing
+		settings.killSwitch = next;
 		await settings.save();
 		const tunnel = (await switcher.list()).find((c) => c.role === 'tunnel' && c.state === 'on');
 		if (mode === 'always') await nm.rememberAddresses(); // it cannot look them up any more later
@@ -301,6 +353,17 @@ const requests = {
 			if (mode === 'always') await switcher.disconnect();
 		} else if (before === 'connected' && mode === 'connected' && (await nm.locked())) await nm.lock(); // still blocks after a failure
 		else await guard.expect();
+	},
+	setAuto: async ({ vpn, trusted, autostart: start }: Auto) => {
+		const next = {
+			vpn: vpn && isTunnel(String(vpn)) ? String(vpn) : '',
+			trusted: trusted.filter((n) => n.id).map(({ id, name, open }) => ({ id: String(id), name: String(name), ...(open && { open: true }) })),
+		};
+		const changed = JSON.stringify(next) !== JSON.stringify(settings.auto);
+		settings.auto = next;
+		await settings.save();
+		await autostart.set(!!start);
+		if (changed) void auto.restart();
 	},
 	installPlugin: async (): Promise<string | null> => {
 		const { filePaths } = await dialog.showOpenDialog(window!, {
@@ -341,6 +404,9 @@ const requests = {
 	savePlugin: (id: string, values: Record<string, string | boolean>) => plugins.find(String(id)).save(values),
 };
 
+/** Requests that may end or restart a connection. Nothing may connect by itself in between. */
+const CHANGES = new Set(['change', 'remove', 'setKillSwitch', 'installPlugin', 'removePlugin']);
+
 function usePlugin(plugin: Plugin): void {
 	plugin.on('open', (url) => void shell.openExternal(url)); // only http and https, checked by the plugin class
 	switcher.add(plugin);
@@ -355,6 +421,7 @@ if (!app.requestSingleInstanceLock()) {
 	app.on('before-quit', () => (quitting = true));
 	app.on('will-quit', () => {
 		// the VPN itself stays connected
+		auto.stop();
 		nm.stop();
 		void plugins.stop();
 	});
@@ -364,7 +431,8 @@ if (!app.requestSingleInstanceLock()) {
 		ipcMain.handle(name, async (_event, ...args) => {
 			// Electron adds a technical prefix to errors, so return them as values instead.
 			try {
-				return { value: await (handler as (...args: unknown[]) => unknown)(...args) };
+				const action = async () => (handler as (...args: unknown[]) => unknown)(...args);
+				return { value: await (CHANGES.has(name) ? auto.hold(action) : action()) };
 			} catch (error) {
 				return { error: (error as Error).message };
 			} finally {
@@ -394,7 +462,10 @@ if (!app.requestSingleInstanceLock()) {
 		await nm.start()
 			.then(() => (settings.killSwitch.mode === 'always' ? nm.lock() : settings.killSwitch.mode === 'off' ? nm.unlock() : undefined))
 			.catch((error) => console.error(error));
+		await autostart.update().catch((error) => console.error(error));
 		await refresh();
+		ready = true;
+		void auto.check();
 		setInterval(() => {
 			if (latest.connections.some((c) => c.traffic)) void refresh();
 		}, 2000);

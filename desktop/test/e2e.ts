@@ -112,11 +112,12 @@ async function main(): Promise<void> {
 	cleanUp();
 	const [frankfurt, sydney] = servers.map(startServer) as [ReturnType<typeof startServer>, ReturnType<typeof startServer>];
 	const normalRoute = route('1.1.1.1');
+	const dummy = nmcli('-t', '-f', 'NAME,TYPE', 'connection', 'show', '--active').split('\n').find((l) => l.endsWith(':dummy'))!.replace(/:dummy$/, '');
 
 	const app = await _electron.launch({
 		executablePath: process.env.ELECTRON ?? path.resolve('node_modules/electron/dist/electron'),
 		args: ['.', '--no-sandbox', `--user-data-dir=${temp}/profile`],
-		env: { ...process.env, XDG_DATA_HOME: path.join(temp, 'data') } as Record<string, string>,
+		env: { ...process.env, XDG_DATA_HOME: path.join(temp, 'data'), XDG_CONFIG_HOME: path.join(temp, 'config') } as Record<string, string>,
 	});
 	const page = await app.firstWindow();
 	page.on('pageerror', (error) => console.error('page error:', error));
@@ -356,6 +357,36 @@ async function main(): Promise<void> {
 			(await row('Sydney 2').locator('.state').innerText()) === 'Connected' && (await headline()) === 'Frankfurt' && route('10.99.0.1') !== route('1.1.1.1') && route('1.1.1.1').startsWith('wg-'));
 		await row('Sydney 2').locator('.connection').click();
 		await eventually('and ends on its own', () => activeVpns().join() === 'Frankfurt (Own VPN)');
+
+		// Automatic, in all networks that are not trusted
+		await page.click('#disconnect');
+		await eventually('disconnects again', async () => (await headline()) === 'Not connected');
+		const automatic = async (change: () => Promise<unknown>) => {
+			await page.click('#settings');
+			await change();
+			await shot('settings-automatic');
+			await page.click('#form-settings .buttons .primary');
+			await eventually('settings are saved', () => page.locator('#settings-dialog').isHidden());
+		};
+		const autostart = path.join(temp, 'config/autostart/own-vpn.desktop');
+		await automatic(async () => {
+			await page.selectOption('#form-settings [name=vpn]', { label: 'Frankfurt' });
+			await page.locator('#trusted-list label', { hasText: 'dummy' }).locator('input').check();
+		});
+		assert.match(readFileSync(autostart, 'utf8'), /^Exec=.*"--hidden"$/m);
+		await eventually('does not connect in a trusted network', async () => (await page.locator('#detail').innerText()).includes('You trust this network'));
+		assert.deepEqual(activeVpns(), []);
+		await automatic(() => page.locator('#trusted-list label', { hasText: 'dummy' }).locator('input').uncheck());
+		await eventually('connects by itself in other networks', async () => (await headline()) === 'Frankfurt' && (await page.locator('#extras').innerText()).includes('Automatic'), 30);
+		await page.click('#disconnect');
+		await eventually('stays off after disconnecting', async () => (await page.locator('#detail').innerText()).includes('when you join a network again'));
+		nmcli('connection', 'up', dummy);
+		await eventually('connects in the next network', async () => (await headline()) === 'Frankfurt', 30);
+		await automatic(async () => {
+			await page.selectOption('#form-settings [name=vpn]', '');
+			await page.uncheck('#form-settings [name=autostart]');
+		});
+		assert.ok(!existsSync(autostart));
 
 		await app.evaluate(({ app }) => app.quit()).catch(() => {});
 		await eventually('the VPN stays connected after quitting', () => activeVpns().join() === 'Frankfurt (Own VPN)');

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createSocket } from 'node:dgram';
 import { randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { EventEmitter } from 'node:events';
@@ -7,6 +8,7 @@ import { isIP } from 'node:net';
 import { networkInterfaces, userInfo } from 'node:os';
 import { promisify } from 'node:util';
 import { Message, MessageType, systemBus, Variant, type MessageBus } from '@jellybrick/dbus-next';
+import type { Joined } from './auto.ts';
 import { startHttps, stopHttps } from './https-service.ts';
 import {
 	DEFAULT_MTU, HTTPS, KILL_SWITCH, killSwitchProfile, killSwitchText, linkProfile, ORIGIN, PART, wireGuardSettings, withSecrets,
@@ -41,6 +43,18 @@ const REASONS: Record<number, string> = {
 	9: 'The login was cancelled, or your desktop could not ask for the password.',
 	10: 'The login failed. Check your user name and password.',
 };
+
+const USER_DISCONNECTED = 2;
+
+/** Value of NMConnectivityState: a website for the login gets in the way */
+const PORTAL = 2;
+/** ms */
+const PORTAL_TIMEOUT = 3000;
+
+/** These run on top of a network */
+const NO_NETWORKS = ['vpn', 'wireguard', 'tun', 'ip-tunnel', 'loopback'];
+/** These have no router with a hardware address, so the connection itself has to do */
+const WITHOUT_ROUTER = ['gsm', 'cdma', 'pppoe', 'dummy'];
 
 // Flags of AddConnection2 and Update2
 const TO_DISK = 0x1;
@@ -114,6 +128,10 @@ export class NetworkManager extends EventEmitter<{ change: [] }> implements Sour
 	/** Connections made of temporary profiles that are being started */
 	private starting = new Map<string, { cancel: AbortController; done: Promise<void> }>();
 	private ending = new Set<string>();
+	/** When the user ended a connection, here or somewhere else */
+	endedByUser = 0;
+	/** Routers of the current networks: their hardware address, or null while waiting for it */
+	private routers = new Map<string, string | null>();
 	/** When the address of a server was looked up */
 	private resolved = new Map<string, number>();
 	private locking: Promise<unknown> = Promise.resolve();
@@ -142,15 +160,19 @@ export class NetworkManager extends EventEmitter<{ change: [] }> implements Sour
 
 	private onMessage(message: Message): void {
 		if (message.type !== MessageType.SIGNAL) return;
+		if (message.member === 'NameOwnerChanged') this.routers.clear();
 		if (message.interface === ACTIVE && message.member === 'StateChanged') {
 			this.reasons.set(message.path!, message.body[1] as number);
+			if (message.body[0] === DEACTIVATED && message.body[1] === USER_DISCONNECTED) this.endedByUser = Date.now();
 		}
 		const relevant =
 			message.member === 'NameOwnerChanged' ||
 			message.interface === ACTIVE ||
 			message.path?.startsWith(SETTINGS) ||
 			(message.path === ROOT && message.member === 'PropertiesChanged') ||
-			message.path?.startsWith(`${ROOT}/ActiveConnection`);
+			message.path?.startsWith(`${ROOT}/ActiveConnection`) ||
+			// A network can be active before its gateway is known.
+			/\/IP[46]Config\//.test(message.path ?? '');
 		if (relevant) this.emit('change');
 	}
 
@@ -180,6 +202,57 @@ export class NetworkManager extends EventEmitter<{ change: [] }> implements Sour
 			}),
 		);
 		return all.filter((a) => a !== null);
+	}
+
+	/** The networks that the computer is in, without VPNs and without those that lead nowhere, like the ones of virtual machines */
+	async networks(): Promise<Joined[]> {
+		const paths = await this.property<string[]>(ROOT, NM, 'ActiveConnections');
+		for (const path of this.routers.keys()) if (!paths.includes(path)) this.routers.delete(path);
+		const all = await Promise.all(paths.map((path) => this.network(path).catch(() => null))); // it ended in the meantime
+		return all.filter((n) => n !== null);
+	}
+
+	private async network(path: string): Promise<Joined | null> {
+		const get = <T>(name: string) => this.property<T>(path, ACTIVE, name);
+		const [type, state] = [await get<string>('Type'), await get<number>('State')];
+		if (NO_NETWORKS.includes(type) || state !== ACTIVATED) return null;
+		const [ip4, ip6, profile, uuid, name, devices] = await Promise.all([
+			get<string>('Ip4Config'), get<string>('Ip6Config'), get<string>('Connection'), get<string>('Uuid'), get<string>('Id'), get<string[]>('Devices'),
+		]);
+		const gatewayOf = (config: string, version: 4 | 6) =>
+			config === '/' ? '' : this.property<string>(config, `${NM}.IP${version}Config`, 'Gateway').catch(() => '');
+		const gateway = (await gatewayOf(ip4, 4)) || (await gatewayOf(ip6, 6));
+		if (!gateway) return null;
+
+		if (type === '802-11-wireless') {
+			const settings = (await this.call(profile, PROFILE, 'GetSettings')) as Settings;
+			const key = settings['802-11-wireless-security']?.['key-mgmt']?.value;
+			return { path, id: `wifi ${uuid}`, name, ...((!key || key === 'none' || key === 'owe') && { open: true }) };
+		}
+		if (WITHOUT_ROUTER.includes(type)) return { path, id: `connection ${uuid}`, name };
+		// Every cable uses the same connection, so only the router tells the networks apart.
+		const full = `${name} (${gateway})`;
+		if (gateway.includes(':')) return { path, id: `router ${gateway}`, name: full };
+		const device = devices[0] ? await this.property<string>(devices[0], `${NM}.Device`, 'Interface') : '';
+		const router = this.routers.get(path) || (await hardwareAddress(gateway, device));
+		if (router) this.routers.set(path, router);
+		else if (!this.routers.has(path) && this.settings.auto.vpn) {
+			this.routers.set(path, null);
+			void askRouter(gateway, device).then(() => {
+				if (this.routers.get(path) === null) this.routers.set(path, '');
+				this.emit('change');
+			});
+		}
+		return { path, id: router ? `router ${router}` : '', name: full, ...(this.routers.get(path) === null && { pending: true }) };
+	}
+
+	/** Whether the network redirects everything to a website for the login. Not every system checks that. */
+	async portal(): Promise<boolean> {
+		const latest = () => this.property<number>(ROOT, NM, 'Connectivity').catch(() => 0);
+		if (!(await this.property<boolean>(ROOT, NM, 'ConnectivityCheckEnabled').catch(() => false))) return false;
+		// Right after joining, the latest result is still the one of the network before. An answer can take 20 s.
+		const now = this.call(ROOT, NM, 'CheckConnectivity');
+		return (await Promise.race([now, sleep(PORTAL_TIMEOUT).then(latest)]).catch(latest)) === PORTAL;
 	}
 
 	async list(): Promise<Listed[]> {
@@ -675,6 +748,23 @@ export class NetworkManager extends EventEmitter<{ change: [] }> implements Sour
 			...(kind === 'openconnect' && { protocol: data.protocol ?? 'anyconnect' }),
 		};
 	}
+}
+
+/** From the kernel, which only knows it after it sent something there */
+async function hardwareAddress(ip: string, device: string): Promise<string> {
+	const lines = (await readFile('/proc/net/arp', 'utf8')).split('\n').map((l) => l.split(/\s+/));
+	return lines.find((l) => l[0] === ip && l[5] === device && l[2] !== '0x0')?.[3] ?? '';
+}
+
+/** Makes the kernel ask for the hardware address, and waits for it. */
+async function askRouter(ip: string, device: string): Promise<void> {
+	const socket = createSocket('udp4');
+	socket.on('error', () => {});
+	for (let i = 0; i < 15 && !(await hardwareAddress(ip, device)); i++) {
+		if (i % 5 === 0) socket.send('', 9, ip, () => {}); // the port for things to discard
+		await sleep(200);
+	}
+	socket.close();
 }
 
 /** Linux allows 15 characters. */

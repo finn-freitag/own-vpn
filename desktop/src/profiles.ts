@@ -299,7 +299,8 @@ export const killSwitchText = ({ mode, lan }: KillSwitch, servers: string[]) => 
  * the device, where everything vanishes. It is only for this check, WireGuard's marked packets do not use it.
  * Without the local network, the router is affected too: the computer would not even answer when it asks for the
  * hardware address. Its address is not known here, so then everything has this route. Programs wait a while then,
- * instead of failing at once.
+ * instead of failing at once. The unreachable route stays behind it, because this one does not count for programs that
+ * choose their network device themselves.
  */
 export function killSwitchProfile({ mode, lan }: KillSwitch, servers: string[], variant: 0 | 1, username: string): Settings {
 	const table = LOCK + variant;
@@ -312,7 +313,8 @@ export function killSwitchProfile({ mode, lan }: KillSwitch, servers: string[], 
 		method: new Variant('s', 'manual'),
 		'address-data': new Variant('aa{sv}', [{ address: new Variant('s', address), prefix: new Variant('u', family === 4 ? 32 : 128) }]),
 		...routing(family, [
-			{ to: family === 4 ? '0.0.0.0/0' : '::/0', table, unreachable: lan || family === 6 },
+			{ to: family === 4 ? '0.0.0.0/0' : '::/0', table, unreachable: true, metric: 9000 },
+			...(lan || family === 6 ? [] : [{ to: '0.0.0.0/0', table }]),
 			...servers.map((server) => ({ to: single(server), table })),
 		], rules),
 	});

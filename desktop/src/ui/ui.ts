@@ -1,4 +1,4 @@
-import type { Api, Connection, Field, KillSwitch, PickedFile, PluginInfo, Snapshot, WireGuardOptions } from '../types.ts';
+import type { Api, AutoStatus, Connection, Field, KillSwitch, Network, PickedFile, PluginInfo, Snapshot, WireGuardOptions } from '../types.ts';
 
 declare global {
 	interface Window {
@@ -20,7 +20,7 @@ const PROTOCOLS: Record<string, string> = {
 	array: 'Array Networks',
 };
 
-let snapshot: Snapshot = { connections: [], plugins: [], killSwitch: { mode: 'off', lan: true, active: false } };
+let snapshot: Snapshot = { connections: [], plugins: [], killSwitch: { mode: 'off', lan: true, active: false }, auto: { vpn: '', trusted: [], autostart: false, networks: [] } };
 
 // ---- Main view ----
 
@@ -36,8 +36,20 @@ function bytes(n: number): string {
 
 const STATE_TEXT = { off: '', connecting: 'Connecting…', on: 'Connected', disconnecting: 'Disconnecting…' };
 
+/** Why nothing is connected although a VPN is supposed to connect automatically */
+function autoText(status: AutoStatus | undefined, name: string, error = ''): string {
+	switch (status) {
+		case 'trusted': return `You trust this network, so ${name} does not connect automatically.`;
+		case 'paused': return `${name} connects automatically when you join a network again.`;
+		case 'portal': return `Log in to this network first. ${name} connects after that.`;
+		case 'retry': return `${error} Trying again soon.`.trim();
+		case 'failed': return error;
+		default: return '';
+	}
+}
+
 function render(): void {
-	const { connections, problem, killSwitch } = snapshot;
+	const { connections, problem, killSwitch, auto } = snapshot;
 	const tunnels = connections.filter((c) => c.role === 'tunnel');
 	const networks = connections.filter((c) => c.role === 'network');
 	const active = tunnels.filter((c) => c.state !== 'off');
@@ -46,6 +58,8 @@ function render(): void {
 
 	let headline = 'Not connected';
 	let detail = tunnels.length ? 'Choose a VPN to connect.' : '';
+	const automatic = find(auto.vpn);
+	if (automatic) detail = autoText(auto.status, automatic.name, auto.error) || detail;
 	const blocked = killSwitch.active && !current;
 	const extras: string[] = [];
 	if (problem) {
@@ -59,6 +73,7 @@ function render(): void {
 		const first = current.options?.role === 'tunnel' && find(current.options.via);
 		if (first) extras.push(`Through ${first.name}`);
 		if (current.https) extras.push('Over HTTPS');
+		if (auto.status === 'automatic') extras.push('Automatic');
 		if (killSwitch.active) extras.push('Kill switch on');
 		else if (killSwitch.mode !== 'off') extras.push('Without kill switch');
 	} else if (current) {
@@ -336,20 +351,60 @@ const settingsForm = $<HTMLFormElement>('form-settings');
 function showMode(): void {
 	const mode = field(settingsForm, 'mode').value as KillSwitch['mode'];
 	setText($('mode-hint'), MODES[mode]);
+	const vpnChosen = !!field(settingsForm, 'vpn').value;
+	setText($('auto-hint'), vpnChosen
+		? `When you join a network that you do not trust. The app has to run for that.${mode === 'always' ? ' In trusted networks, the kill switch still blocks the internet until you connect.' : ''}`
+		: 'Can protect you in public Wi-Fi, and leave you alone at home.');
+	$('trusted').hidden = !vpnChosen;
 	$('lan-field').hidden = $('kill-switch-hint').hidden = mode === 'off';
 }
 field(settingsForm, 'mode').addEventListener('change', showMode);
+field(settingsForm, 'vpn').addEventListener('change', () => {
+	if (field(settingsForm, 'vpn').value) field(settingsForm, 'autostart').checked = true; // it does not work otherwise
+	showMode();
+});
+
+/** The networks that can be trusted: the current ones, and those that already are */
+let offered: Network[] = [];
+
+function showNetworks(): void {
+	const { trusted, networks } = snapshot.auto;
+	// The computer may join a network while the dialog is open. What was ticked stays.
+	const chosen = new Map(offered.map((n, i) => [n.id, field(settingsForm, `network${i}`).checked]));
+	const current = networks.filter((n) => n.id);
+	const before = offered.filter((o) => chosen.get(o.id) && !trusted.some((t) => t.id === o.id));
+	offered = [...current, ...[...trusted, ...before].filter((t) => !current.some((n) => n.id === t.id))];
+	$('no-networks').hidden = offered.length > 0;
+	$('trusted-list').replaceChildren(...offered.map((network, i) => {
+		const isCurrent = i < current.length;
+		const hint = [isCurrent && 'You are here now.', network.open && 'It has no password, so anyone can imitate it.'].filter(Boolean).join(' ');
+		return toElement({ name: `network${i}`, type: 'checkbox', label: network.name, value: chosen.get(network.id) ?? trusted.some((t) => t.id === network.id), hint });
+	}));
+}
 
 $('settings').addEventListener('click', () => {
 	formError(settingsForm, '');
 	field(settingsForm, 'mode').value = snapshot.killSwitch.mode;
 	field(settingsForm, 'lan').checked = snapshot.killSwitch.lan;
+	const { auto, connections } = snapshot;
+	const tunnels = connections.filter((c) => c.role === 'tunnel');
+	field<HTMLSelectElement>(settingsForm, 'vpn').replaceChildren(new Option('Never', ''), ...tunnels.map((c) => new Option(c.name, c.id)));
+	field(settingsForm, 'vpn').value = tunnels.some((c) => c.id === auto.vpn) ? auto.vpn : '';
+	field(settingsForm, 'autostart').checked = auto.autostart;
+	offered = [];
+	showNetworks();
 	showMode();
 	$<HTMLDialogElement>('settings-dialog').showModal();
 });
 
-onSubmit('form-settings', (form) =>
-	vpn.setKillSwitch({ mode: field(form, 'mode').value as KillSwitch['mode'], lan: field(form, 'lan').checked }));
+onSubmit('form-settings', async (form) => {
+	await vpn.setKillSwitch({ mode: field(form, 'mode').value as KillSwitch['mode'], lan: field(form, 'lan').checked });
+	await vpn.setAuto({
+		vpn: field(form, 'vpn').value,
+		trusted: offered.filter((_, i) => field(form, `network${i}`).checked),
+		autostart: field(form, 'autostart').checked,
+	});
+});
 
 // ---- Plugins ----
 
@@ -500,8 +555,10 @@ $('remove-plugin').addEventListener('click', async () => {
 // ---- Start ----
 
 const update = (next: Snapshot) => {
+	const joined = JSON.stringify(next.auto.networks) !== JSON.stringify(snapshot.auto.networks);
 	snapshot = next;
 	render();
+	if (joined && $<HTMLDialogElement>('settings-dialog').open) showNetworks();
 };
 vpn.onSnapshot(update);
 void vpn.snapshot().then(update);

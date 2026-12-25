@@ -21,6 +21,7 @@ const api = {
 	change: invoke('change'),
 	remove: invoke('remove'),
 	setKillSwitch: invoke('setKillSwitch'),
+	setAuto: invoke('setAuto'),
 	installPlugin: invoke('installPlugin'),
 	removePlugin: invoke('removePlugin'),
 	pluginSettings: invoke('pluginSettings'),

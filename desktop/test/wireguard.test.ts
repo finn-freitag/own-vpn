@@ -156,7 +156,7 @@ test('the kill switch blocks both IP versions and names', () => {
 	assert.deepEqual(routing(profile, 'ipv6'), ['30020 specific table 254', '30021 unmarked table 39262', 'unreachable ::/0 table 39262']);
 	assert.deepEqual(profile.ipv4!['dns-search']!.value, ['~']);
 	const strict = routing(killSwitchProfile({ mode: 'connected', lan: false }, [], 0, 'me'));
-	assert.deepEqual(strict, ['30011 unmarked table 39261', 'route 0.0.0.0/0 table 39261']);
+	assert.deepEqual(strict, ['30011 unmarked table 39261', 'unreachable 0.0.0.0/0 table 39261', 'route 0.0.0.0/0 table 39261'], 'also for programs that choose their network device');
 	const noDns = original('0.0.0.0/0');
 	delete noDns.ipv4!.dns;
 	assert.ok(linkProfile({ ...link('0.0.0.0/0', { killSwitch: true }), original: noDns }).ipv4!.dns, 'DNS must go through the VPN');

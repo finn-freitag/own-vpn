@@ -139,6 +139,18 @@ By default, your computer uses the normal internet connection if a VPN fails, an
 - Login pages of public Wi-Fi do not open while it blocks. Disconnect or turn it off for a moment.
 - If you uninstall the app while it blocks, delete the connection *Kill switch (Own VPN)* in the network settings of your system.
 
+### Connect automatically
+
+The app can connect to a VPN by itself when you join a network that you do not trust, such as public Wi-Fi. Choose the VPN under *Settings* → *Connect automatically*, and tick the networks where you do not need it. To add a network there, join it first.
+
+- If you disconnect, it stays off until you join a network again. If the VPN fails, it connects again.
+- In a trusted network, only a VPN that was started automatically ends. With the kill switch on *Always*, it stays on.
+- The app has to run for this. *Start Own VPN when you log in* starts it in the background.
+- For a moment after joining, programs still use the normal connection, and longer if the network is slow or wants you to log in on a website. The kill switch on *Always* prevents that, but then login pages do not open.
+- If the network has a login page, the app waits until you have logged in. This needs the connectivity check of NetworkManager. Without it, disconnect to log in, and connect again after that.
+- Wi-Fi is recognized by its saved connection, and other networks by the hardware address of the router. Anyone can imitate a Wi-Fi without a password, and someone in your network can imitate the router. Only trust networks where that does not matter.
+- VPNs that ask for a password try only once per network.
+
 ### Plugins
 
 Plugins add other kinds of connections. Download one from the [latest release](https://github.com/finn-freitag/own-vpn/releases/latest), choose *Plugins* → *Install from file…* and select it. A plugin is a program that can read your files, so only install plugins from people you trust.

@@ -171,7 +171,22 @@
 					<small>For printers and other devices near you. Turn this off in networks that you do not trust.</small>
 				</span>
 			</label>
-			<p class="hint" id="kill-switch-hint">Works with WireGuard VPNs. A connected VPN restarts when you save.</p>
+			<p class="hint" id="kill-switch-hint">Works with WireGuard VPNs. A connected VPN restarts when you change this.</p>
+			<label class="field">Connect automatically
+				<select name="vpn"></select>
+				<small id="auto-hint"></small>
+			</label>
+			<fieldset id="trusted" hidden>
+				<legend>Trusted networks</legend>
+				<div id="trusted-list"></div>
+				<p class="hint" id="no-networks">Join a network to add it here.</p>
+			</fieldset>
+			<label class="check">
+				<input type="checkbox" name="autostart">
+				<span>Start Own VPN when you log in
+					<small>It runs in the background, without opening a window.</small>
+				</span>
+			</label>
 			<p class="form-error" role="alert" hidden></p>
 			<div class="buttons">
 				<button type="button" data-close>Cancel</button>

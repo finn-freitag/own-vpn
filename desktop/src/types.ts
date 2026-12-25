@@ -64,6 +64,30 @@ export interface KillSwitch {
 	lan: boolean;
 }
 
+/** A network that the computer can be in, like the Wi-Fi at home */
+export interface Network {
+	/** How it is recognized: by the saved Wi-Fi, by the hardware address of the router, or by the connection. Empty if unknown. */
+	id: string;
+	name: string;
+	/** Wi-Fi without a password, which anyone can imitate */
+	open?: boolean;
+}
+
+/** Connects to a VPN in all networks that the user does not trust */
+export interface Auto {
+	/** Id of the VPN, empty if this is off */
+	vpn: string;
+	trusted: Network[];
+	/** Start the app when the user logs in */
+	autostart: boolean;
+}
+
+/**
+ * "automatic": connected by itself. "trusted": not necessary here. "paused": the user disconnected.
+ * "portal": waits until the user has logged in to the network. "retry", "failed": it did not work, with or without another attempt.
+ */
+export type AutoStatus = 'automatic' | 'trusted' | 'paused' | 'portal' | 'retry' | 'failed';
+
 export interface PluginInfo {
 	id: string;
 	name: string;
@@ -86,6 +110,8 @@ export interface Snapshot {
 	plugins: PluginInfo[];
 	/** "active": it blocks everything that does not use a VPN right now. */
 	killSwitch: KillSwitch & { active: boolean };
+	/** "networks" are the ones that the computer is in right now. */
+	auto: Auto & { networks: Network[]; status?: AutoStatus; error?: string };
 	/** Set if NetworkManager cannot be reached */
 	problem?: string;
 }
@@ -125,6 +151,7 @@ export interface Api {
 	change(id: string, changes: Changes): Promise<void>;
 	remove(id: string): Promise<void>;
 	setKillSwitch(killSwitch: KillSwitch): Promise<void>;
+	setAuto(auto: Auto): Promise<void>;
 	/** Returns the id of the new plugin, or null if the user cancelled */
 	installPlugin(): Promise<string | null>;
 	removePlugin(id: string): Promise<void>;

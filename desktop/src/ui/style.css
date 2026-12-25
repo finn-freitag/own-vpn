@@ -131,6 +131,12 @@ output:empty { display: none; }
 .buttons { display: flex; justify-content: flex-end; gap: 8px; }
 .space { flex: 1; }
 
+fieldset { display: grid; gap: 10px; min-width: 0; margin: 0; padding: 0; border: 0; font-size: 14px; }
+legend { margin-bottom: 6px; padding: 0; }
+#trusted-list { display: grid; gap: 10px; max-height: 190px; overflow-y: auto; }
+#trusted-list:empty { display: none; }
+#trusted-list span { min-width: 0; overflow-wrap: anywhere; }
+
 /* Plugins */
 #plugins-dialog { gap: 14px; }
 #plugins-dialog[open] { display: grid; }
